@@ -119,6 +119,11 @@ jobs:
         env:
           CARGO_TARGET_TRIPLE: ${{ inputs.rust-target != 'x86_64-unknown-linux-gnu' && inputs.rust-target || '' }}
         run: |
+          # REL-009: darwin keeps a packed .dSYM for the symbols sidecar;
+          # Linux stays split-debuginfo "off" and is split post-link.
+          case "${{ inputs.rust-target }}" in
+            *apple-darwin) export CARGO_PROFILE_RELEASE_SPLIT_DEBUGINFO=packed ;;
+          esac
           if [ -n "$CARGO_TARGET_TRIPLE" ]; then
             soldr cargo build --release --bin fastled --target "$CARGO_TARGET_TRIPLE"
             case "$CARGO_TARGET_TRIPLE" in
@@ -144,9 +149,27 @@ jobs:
               BIN_SRC="target/release/${EXE_NAME}"
             fi
           fi
+          echo "FASTLED_BIN_SRC=$BIN_SRC" >> "$GITHUB_ENV"
+          echo "FASTLED_EXE_NAME=$EXE_NAME" >> "$GITHUB_ENV"
+          ls -lh "$BIN_SRC"
+
+      # REL-009 (#296): move the line tables into
+      # fastled-v<version>-<triple>-symbols.tar.zst and slim the cargo output
+      # in place (setup.py re-copies it into the wheel), before Authenticode
+      # signing so the signed bytes are the shipped bytes. A missing sidecar
+      # fails the build.
+      - name: Split debug symbols into the release sidecar
+        env:
+          RUST_TARGET: ${{ inputs.rust-target }}
+        run: |
+          if [ -z "$RUST_TARGET" ]; then
+            echo "::error::REL-009 sidecars need an explicit rust-target" >&2
+            exit 1
+          fi
+          python ci/stage_symbols.py stage --binary "$FASTLED_BIN_SRC" --triple "$RUST_TARGET" --out symbols
           mkdir -p src/fastled/bin
-          cp -f "$BIN_SRC" "src/fastled/bin/${EXE_NAME}"
-          ls -lh src/fastled/bin/
+          cp -f "$FASTLED_BIN_SRC" "src/fastled/bin/${FASTLED_EXE_NAME}"
+          ls -lh src/fastled/bin/ symbols/
 
       # Azure Artifact Signing (Authenticode), OIDC only. Signs the cargo
       # output in place (setup.py re-copies it into the wheel) and the bundled
@@ -251,6 +274,13 @@ jobs:
         with:
           name: binary-${{ inputs.runs-on }}-${{ inputs.rust-target || 'native' }}
           path: src/fastled/bin/fastled*
+          if-no-files-found: error
+
+      - name: Upload debug-symbol sidecar
+        uses: actions/upload-artifact@v4
+        with:
+          name: symbols-${{ inputs.runs-on }}-${{ inputs.rust-target || 'native' }}
+          path: symbols/*-symbols.tar.zst
           if-no-files-found: error
 
       - name: Upload failure logs

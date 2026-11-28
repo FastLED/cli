@@ -197,6 +197,14 @@ jobs:
         with:
           pattern: binary-*
           path: binaries
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: symbols-*
+          path: symbols
+      - name: Check debug-symbol sidecars before tagging (REL-009)
+        env:
+          VERSION: ${{ needs.detect-version.outputs.version }}
+        run: python ci/stage_symbols.py check --symbols symbols --version "$VERSION"
       - name: Check wheel and binary artifacts before tagging
         env:
           VERSION: ${{ needs.detect-version.outputs.version }}
@@ -310,6 +318,17 @@ jobs:
           pattern: binary-*
           path: binaries
 
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ inputs.candidate_sha }}
+          path: src
+
+      - name: Download debug-symbol sidecars
+        uses: actions/download-artifact@v4
+        with:
+          pattern: symbols-*
+          path: symbols
+
       - name: Prepare release files
         shell: bash
         run: |
@@ -326,12 +345,16 @@ jobs:
             esac
           done
           cd ..
+          # REL-009: one sidecar per target; a missing one fails the release.
+          python src/ci/stage_symbols.py check --symbols symbols --version "${{ needs.detect-version.outputs.version }}"
+          find symbols -name '*-symbols.tar.zst' -exec cp {} release/ \;
+          python src/ci/stage_symbols.py sums --dir release
           ls -la release/
 
       - name: Sign release artifacts with sigstore
         uses: sigstore/gh-action-sigstore-python@v3.3.0
         with:
-          inputs: ./release/*.zip
+          inputs: ./release/*.zip ./release/*-symbols.tar.zst ./release/SHA256SUMS
           release-signing-artifacts: true
 
       - name: Create GitHub Release
@@ -340,6 +363,8 @@ jobs:
           tag_name: v${{ needs.detect-version.outputs.version }}
           files: |
             release/*.zip
+            release/*-symbols.tar.zst
+            release/SHA256SUMS
             release/*.sigstore
           draft: false
           prerelease: false
