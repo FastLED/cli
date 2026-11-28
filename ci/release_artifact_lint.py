@@ -17,6 +17,48 @@ TARGET_PLATFORMS = {
     "aarch64-apple-darwin": "macosx_11_0_arm64",
 }
 MAX_WHEEL_BYTES = 100_000_000  # Conservative PyPI per-file limit.
+# REL-009 owner rule (#296): debug symbols ship only as GitHub release
+# sidecars, never inside a wheel.
+SYMBOL_SUFFIXES = (".pdb", ".debug", ".dwp", ".dwo", "-symbols.tar.zst")
+
+
+def _elf_debug_sections(data: bytes) -> list[str]:
+    """Names of .debug_*/.zdebug_* sections in a little-endian ELF64 image."""
+    if len(data) < 64 or data[:4] != b"\x7fELF" or data[4:6] != b"\x02\x01":
+        return []
+    shoff = int.from_bytes(data[0x28:0x30], "little")
+    shentsize = int.from_bytes(data[0x3A:0x3C], "little")
+    shnum = int.from_bytes(data[0x3C:0x3E], "little")
+    shstrndx = int.from_bytes(data[0x3E:0x40], "little")
+    if shentsize < 64 or shstrndx >= shnum or shoff + shnum * shentsize > len(data):
+        return []
+
+    def header(index: int) -> bytes:
+        start = shoff + index * shentsize
+        return data[start : start + 64]
+
+    strtab = header(shstrndx)
+    str_off = int.from_bytes(strtab[0x18:0x20], "little")
+    str_size = int.from_bytes(strtab[0x20:0x28], "little")
+    names = data[str_off : str_off + str_size]
+    found = []
+    for index in range(shnum):
+        name_off = int.from_bytes(header(index)[0:4], "little")
+        name = names[name_off:].split(b"\0", 1)[0].decode("latin-1")
+        if name.startswith((".debug_", ".zdebug_")):
+            found.append(name)
+    return found
+
+
+def wheel_symbol_problems(members: dict[str, bytes]) -> list[str]:
+    """Symbol files or unstripped ELF binaries among a wheel's members."""
+    problems = []
+    for name, data in members.items():
+        if ".dSYM/" in name or name.endswith((".dSYM", *SYMBOL_SUFFIXES)):
+            problems.append(f"{name}: debug-symbol file in wheel")
+        elif sections := _elf_debug_sections(data):
+            problems.append(f"{name}: unstripped debug sections {sections}")
+    return problems
 
 
 def check(wheel_root: Path, binary_root: Path, version: str) -> dict:
@@ -57,6 +99,14 @@ def check(wheel_root: Path, binary_root: Path, version: str) -> dict:
                 raise ValueError(
                     f"invalid wheel archive: {path} (bad member: {bad_member})"
                 )
+            problems = wheel_symbol_problems(
+                {
+                    name: archive.read(name) if name.startswith("fastled/bin/") else b""
+                    for name in archive.namelist()
+                }
+            )
+            if problems:
+                raise ValueError(f"symbols in wheel {path.name}: {problems}")
         wheels.append({"name": path.name, "bytes": size})
 
     binary_dirs = (
