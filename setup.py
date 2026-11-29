@@ -89,6 +89,21 @@ def _copy_first_available_binary(root: Path) -> bool:
 def ensure_bundled_fastled_binary(root: Path = ROOT) -> None:
     dest = root / "src" / "fastled" / "bin" / EXE_NAME
 
+    staged = os.environ.get("FASTLED_STAGED_BINARY")
+    if staged:
+        # REL-009 (#296): CI already built, symbol-split and signed this
+        # binary; rebuilding would replace it and orphan its sidecar.
+        src = Path(staged)
+        if not src.is_absolute():
+            src = root / src
+        if not src.is_file():
+            raise RuntimeError(f"FASTLED_STAGED_BINARY not found: {src}")
+        _remove_stale_bundled_binaries(root)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(src, dest)
+        os.utime(dest)
+        return
+
     if (root / "Cargo.toml").is_file():
         # Source build: a pre-existing binary may predate the current source
         # (issue #165 shipped a broken viewer for days this way), so always

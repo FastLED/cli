@@ -420,6 +420,51 @@ def test_release_artifact_lint_checks_exact_six_wheels_and_binaries(tmp_path):
         artifacts.check(wheels, binaries, "2.0.23")
 
 
+def _elf64(section_names):
+    """A minimal little-endian ELF64 image whose section headers name `section_names`."""
+    import struct
+
+    names = ["", *section_names, ".shstrtab"]
+    strtab = b""
+    offsets = []
+    for name in names:
+        offsets.append(len(strtab))
+        strtab += name.encode() + b"\0"
+    shoff = 64 + len(strtab)
+    header = b"\x7fELF\x02\x01\x01" + b"\0" * 9
+    header += struct.pack(
+        "<HHIQQQIHHHHHH",
+        *(2, 62, 1, 0, 0, shoff, 0, 64, 0, 0, 64, len(names), len(names) - 1),
+    )
+    sections = b""
+    for index, offset in enumerate(offsets):
+        kind = 3 if index == len(names) - 1 else (0 if index == 0 else 1)
+        start, size = (64, len(strtab)) if kind == 3 else (0, 0)
+        sections += struct.pack(
+            "<IIQQQQIIQQ", offset, kind, 0, 0, start, size, 0, 0, 1, 0
+        )
+    return header + strtab + sections
+
+
+def test_release_artifact_lint_rejects_symbols_in_wheels():
+    """REL-009 owner rule (#296): wheels ship stripped binaries, never sidecars."""
+    stripped = _elf64([".text", ".rodata"])
+    assert artifacts.wheel_symbol_problems({"fastled/bin/fastled": stripped}) == []
+    debug = _elf64([".text", ".debug_line", ".debug_info"])
+    assert artifacts.wheel_symbol_problems({"fastled/bin/fastled": debug})
+    for member in (
+        "fastled/bin/fastled.pdb",
+        "fastled/bin/fastled.dSYM/Contents/Resources/DWARF/fastled",
+        "fastled/bin/fastled.debug",
+        "fastled/bin/fastled.dwp",
+        "fastled/fastled-v2.0.23-x86_64-unknown-linux-gnu-symbols.tar.zst",
+    ):
+        assert artifacts.wheel_symbol_problems({member: b"x"}), member
+    # The literal ".debug_line" in data (gimli embeds it) is not a section.
+    data_only = {"fastled/bin/fastled": b"\0.debug_line\0"}
+    assert artifacts.wheel_symbol_problems(data_only) == []
+
+
 def test_cross_target_wheel_build_preserves_target_for_setup_py():
     build = (WORKFLOWS / "_build.yml").read_text()
     wheel_step = build.split("      - name: Build wheel\n", 1)[1].split(

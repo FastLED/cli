@@ -20,7 +20,11 @@ kernal-api = { version = "=0.1.19", features = ["fs", "fs-watch", "hash-sha256",
 
 [profile.release]
 debug = "line-tables-only"
-split-debuginfo = "packed"
+# REL-009 (#296): ci/stage_symbols.py carves the line tables into a
+# per-target -symbols.tar.zst sidecar after linking. Linux stays "off"
+# (post-link objcopy split); darwin release builds override to "packed" via
+# CARGO_PROFILE_RELEASE_SPLIT_DEBUGINFO in _build.yml for the .dSYM.
+split-debuginfo = "off"
 strip = "none"
 
 [profile.dev.package.kernal-api]
