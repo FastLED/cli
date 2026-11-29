@@ -20,6 +20,9 @@ MAX_WHEEL_BYTES = 100_000_000  # Conservative PyPI per-file limit.
 # REL-009 owner rule (#296): debug symbols ship only as GitHub release
 # sidecars, never inside a wheel.
 SYMBOL_SUFFIXES = (".pdb", ".debug", ".dwp", ".dwo", "-symbols.tar.zst")
+# rustc's gdb pretty-printer loader: not DWARF, and `strip --strip-debug`
+# deliberately keeps it (forge-ci/ci.yml#574).
+NON_DWARF_DEBUG_SECTIONS = frozenset({".debug_gdb_scripts"})
 
 
 def _elf_debug_sections(data: bytes) -> list[str]:
@@ -45,7 +48,10 @@ def _elf_debug_sections(data: bytes) -> list[str]:
     for index in range(shnum):
         name_off = int.from_bytes(header(index)[0:4], "little")
         name = names[name_off:].split(b"\0", 1)[0].decode("latin-1")
-        if name.startswith((".debug_", ".zdebug_")):
+        if (
+            name.startswith((".debug_", ".zdebug_"))
+            and name not in NON_DWARF_DEBUG_SECTIONS
+        ):
             found.append(name)
     return found
 

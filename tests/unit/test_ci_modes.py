@@ -607,3 +607,21 @@ def test_artifact_download_drops_token_at_blob_redirect(monkeypatch):
         assert verify.download(f"http://127.0.0.1:{port}/zip") == b"zipbytes"
     finally:
         server.shutdown()
+
+
+def test_release_artifact_lint_allows_debug_gdb_scripts_only():
+    """`strip --strip-debug` keeps rustc's .debug_gdb_scripts (not DWARF), forge-ci/ci.yml#574."""
+    kept = _elf64([".text", ".debug_gdb_scripts", ".gnu_debuglink"])
+    assert artifacts.wheel_symbol_problems({"fastled/bin/fastled": kept}) == []
+    for dwarf in (
+        ".debug_info",
+        ".debug_line",
+        ".debug_abbrev",
+        ".debug_str",
+        ".debug_ranges",
+        ".zdebug_info",
+    ):
+        image = _elf64([".text", ".debug_gdb_scripts", dwarf])
+        problems = artifacts.wheel_symbol_problems({"fastled/bin/fastled": image})
+        assert problems and dwarf in problems[0], dwarf
+        assert ".debug_gdb_scripts" not in problems[0], dwarf
