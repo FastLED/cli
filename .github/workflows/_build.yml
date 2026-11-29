@@ -122,7 +122,11 @@ jobs:
           # REL-009: darwin keeps a packed .dSYM for the symbols sidecar;
           # Linux stays split-debuginfo "off" and is split post-link.
           case "${{ inputs.rust-target }}" in
-            *apple-darwin) export CARGO_PROFILE_RELEASE_SPLIT_DEBUGINFO=packed ;;
+            *apple-darwin)
+              export CARGO_PROFILE_RELEASE_SPLIT_DEBUGINFO=packed
+              # Persist for every later Cargo invocation in this job.
+              echo "CARGO_PROFILE_RELEASE_SPLIT_DEBUGINFO=packed" >> "$GITHUB_ENV"
+              ;;
           esac
           if [ -n "$CARGO_TARGET_TRIPLE" ]; then
             soldr cargo build --release --bin fastled --target "$CARGO_TARGET_TRIPLE"
@@ -207,6 +211,9 @@ jobs:
           # Native for x86_64 Linux, for the same reason as the build step.
           FASTLED_RUST_TARGET: ${{ inputs.rust-target != 'x86_64-unknown-linux-gnu' && inputs.rust-target || '' }}
         run: |
+          # REL-009 (#296): ship the stripped (and signed) binary staged above;
+          # setup.py must not rebuild it, or the sidecar would not match.
+          export FASTLED_STAGED_BINARY="$FASTLED_BIN_SRC"
           PLAT_NAME=""
           case "${{ inputs.rust-target }}" in
             aarch64-pc-windows-msvc) PLAT_NAME="win_arm64" ;;

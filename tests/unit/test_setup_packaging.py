@@ -140,3 +140,38 @@ def test_copy_prefers_arch_target_and_refreshes_mtime(
     dest = root / "src" / "fastled" / "bin" / mod.EXE_NAME
     assert dest.read_bytes() == b"FRESH"
     assert dest.stat().st_mtime > old, "dest mtime must be refreshed, not copied"
+
+
+def test_staged_binary_skips_rebuild(setup_module, tmp_path, monkeypatch):
+    """REL-009 (#296): a staged (stripped, signed) binary ships as-is.
+
+    Rebuilding after staging would replace the stripped executable (on Darwin
+    with a different split-debuginfo profile) while the sidecar still matches
+    the earlier build.
+    """
+    mod = setup_module
+    root = tmp_path
+    (root / "Cargo.toml").write_text("[workspace]\n", encoding="utf-8")
+    staged = root / "target" / "release" / mod.EXE_NAME
+    staged.parent.mkdir(parents=True)
+    staged.write_bytes(b"STRIPPED")
+
+    def no_cargo(cmd, cwd=None):
+        raise AssertionError(f"cargo must not run for a staged binary: {cmd}")
+
+    monkeypatch.setattr(mod.subprocess, "check_call", no_cargo)
+    monkeypatch.setenv("FASTLED_STAGED_BINARY", str(staged))
+
+    mod.ensure_bundled_fastled_binary(root)
+
+    assert (root / "src" / "fastled" / "bin" / mod.EXE_NAME).read_bytes() == (
+        b"STRIPPED"
+    )
+
+
+def test_missing_staged_binary_fails(setup_module, tmp_path, monkeypatch):
+    mod = setup_module
+    (tmp_path / "Cargo.toml").write_text("[workspace]\n", encoding="utf-8")
+    monkeypatch.setenv("FASTLED_STAGED_BINARY", str(tmp_path / "nope"))
+    with pytest.raises(RuntimeError, match="FASTLED_STAGED_BINARY"):
+        mod.ensure_bundled_fastled_binary(tmp_path)

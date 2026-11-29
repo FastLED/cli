@@ -2,6 +2,7 @@
 
 import importlib.util
 import io
+import shutil
 import sys
 import tarfile
 from pathlib import Path
@@ -19,6 +20,25 @@ sys.modules[SPEC.name] = stage
 SPEC.loader.exec_module(stage)
 
 VERSION = "2.0.23"
+
+# The real zstd codec, kept for the one test that exercises it.
+REAL_COMPRESS = stage.compress
+REAL_DECOMPRESS = stage.decompress
+
+
+@pytest.fixture(autouse=True)
+def _no_zstd(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Orchestration tests must not need the zstd CLI (./install omits it)."""
+    monkeypatch.setattr(stage, "compress", lambda data: data)
+    monkeypatch.setattr(stage, "decompress", lambda data: data)
+
+
+@pytest.mark.skipif(shutil.which("zstd") is None, reason="zstd CLI not installed")
+def test_real_zstd_round_trip() -> None:
+    payload = b"DWARF" * 1000
+    packed = REAL_COMPRESS(payload)
+    assert packed != payload
+    assert REAL_DECOMPRESS(packed) == payload
 
 
 class Recorder:
