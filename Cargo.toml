@@ -26,9 +26,3 @@ debug = "line-tables-only"
 # CARGO_PROFILE_RELEASE_SPLIT_DEBUGINFO in _build.yml for the .dSYM.
 split-debuginfo = "off"
 strip = "none"
-
-[profile.dev.package.kernal-api]
-codegen-units = 1
-
-[profile.test.package.kernal-api]
-codegen-units = 1
