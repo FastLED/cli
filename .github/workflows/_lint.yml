@@ -98,7 +98,7 @@ jobs:
 
       - name: Lint with Dylint
         if: inputs.run-dylint
-        run: soldr lint rust --host-only --check
+        run: env -u RUSTUP_TOOLCHAIN soldr lint rust --host-only --check
       - name: Lint without Dylint
         if: ${{ !inputs.run-dylint }}
         run: ./lint --skip-dylint
