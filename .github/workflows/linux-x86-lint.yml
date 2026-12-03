@@ -38,14 +38,15 @@ jobs:
               && github.event.pull_request.head.repo.full_name == github.repository))
     runs-on: ${{ vars.FORGE_QUICK_LABELS != '' && fromJSON(vars.FORGE_QUICK_LABELS) || 'ubuntu-latest' }}
     timeout-minutes: 2
-    permissions: {}
+    permissions:
+      id-token: write
     outputs:
       runs-on: ${{ steps.select.outputs.runs-on || '"ubuntu-24.04"' }}
     steps:
       - name: Select pool or hosted
         id: select
         continue-on-error: true
-        uses: forge-ci/ci.yml/actions/pool-select@a36bc81ad6ada5fb17398e3e7ba38435cc67a951
+        uses: forge-ci/ci.yml/actions/pool-select@f8fc3b6771d6fb9ca5444d86e7a88ef04a3057b7
         with:
           labels: ${{ vars.FORGE_POOL_LABELS }}
           fallback: ubuntu-24.04
@@ -61,22 +62,26 @@ jobs:
     permissions:
       contents: read
     outputs:
+      attested: ${{ steps.plan.outputs.attested }}
+      trusted: ${{ steps.plan.outputs.trusted }}
       skip_call: ${{ steps.plan.outputs.skip_call }}
-      skip_unit: ${{ steps.plan.outputs.skip_unit }}
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ github.event.pull_request.base.sha }}
+          ref: ${{ github.event.pull_request.head.sha }}
           fetch-depth: 0
+      - name: Ensure PR base commit is present
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: git cat-file -e "${BASE_SHA}^{commit}" 2>/dev/null || git fetch --no-tags origin "$BASE_SHA"
       - uses: astral-sh/setup-uv@v5
       - name: Plan PR gates from the base
         id: plan
-        if: hashFiles('ci/prooft_verify.py') != '' && hashFiles('ci-attestations.yml') != ''
         env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-          PR_TITLE: ${{ github.event.pull_request.title }}
-        run: uv run --no-project python ci/prooft_verify.py "$BASE_SHA" "$HEAD_SHA" "$PR_TITLE"
+          GITHUB_TOKEN: ${{ github.token }}
+        run: >-
+          uvx --from git+https://github.com/forge-ci/ci.yml@f8fc3b6771d6fb9ca5444d86e7a88ef04a3057b7
+          ci-lint local-gate verify --repo . --trust --github-output
 
   call:
     name: Lint (format, Clippy, Dylint)
@@ -93,12 +98,10 @@ jobs:
 
   unit:
     name: Linux x86 Unit Test
-    needs: verify
     if: >-
       !cancelled() && github.event_name == 'pull_request' &&
       contains(github.event.pull_request.labels.*.name, 'ci-test') &&
-      !contains(github.event.pull_request.labels.*.name, 'ci-full') &&
-      needs.verify.outputs.skip_unit != 'true'
+      !contains(github.event.pull_request.labels.*.name, 'ci-full')
     uses: ./.github/workflows/_unit-test.yml
     with:
       source-sha: ${{ github.event.pull_request.head.sha }}

@@ -43,7 +43,8 @@ def test_platform_workflows_have_normalized_tiers():
         ), path.name
         if path.name == "linux-x86-lint.yml":
             assert "needs.verify.outputs.skip_call != 'true'" in workflow
-            assert "needs.verify.outputs.skip_unit != 'true'" in workflow
+            assert "skip_unit" not in workflow
+            assert "local-gate verify --repo . --trust --github-output" in workflow
             assert "'ci-test'" in workflow
             assert (
                 "!contains(github.event.pull_request.labels.*.name, 'ci-full')"

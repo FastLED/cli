@@ -7,6 +7,27 @@ members = [
 [workspace.metadata.dylint]
 libraries = [{ path = "dylints/*" }]
 
+[workspace.metadata.soldr]
+# Authoritative shipped targets (matches ci/release_artifact_lint.py).
+targets = [
+    "x86_64-unknown-linux-gnu",
+    "aarch64-unknown-linux-gnu",
+    "x86_64-pc-windows-msvc",
+    "aarch64-pc-windows-msvc",
+    "x86_64-apple-darwin",
+    "aarch64-apple-darwin",
+]
+
+[workspace.metadata.soldr.lint]
+steps = ["fmt", "clippy", "dylint"]
+extra = [
+    ["uv", "run", "ruff", "check", "--ignore", "I001", "src", "tests", "ci"],
+    ["uv", "run", "black", "--check", "src", "tests", "ci"],
+    ["uv", "run", "isort", "--profile", "black", "--check-only", "src", "tests", "ci"],
+    ["uv", "run", "pyright", "src", "tests", "ci"],
+    ["uv", "run", "python", "ci/lint_python/keyboard_interrupt_checker.py", "src", "tests", "ci"],
+]
+
 [workspace.package]
 version = "2.0.23"
 edition = "2021"
@@ -17,6 +38,17 @@ homepage = "https://github.com/zackees/fastled-wasm"
 
 [workspace.dependencies]
 kernal-api = { version = "=0.1.19", features = ["fs", "fs-watch", "hash-sha256", "archive", "http-client", "http-server", "websocket", "event-stream", "secure-random", "text-similarity", "pty", "terminal-input", "terminal-style", "command-arguments", "command-schema", "config-toml", "source-cpp", "json", "error-context"] }
+
+# forge-ci/ci.yml#585 canonical third-party dependency profile (RUST-035).
+[profile.dev.package."*"]
+debug = false
+opt-level = 0
+codegen-units = 256
+
+[profile.test.package."*"]
+debug = false
+opt-level = 0
+codegen-units = 256
 
 [profile.release]
 debug = "line-tables-only"

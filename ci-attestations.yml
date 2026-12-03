@@ -1,21 +1,14 @@
 version: 1
 lanes:
-  # `run`: what the bare `prooft` runner (and so `./push`) executes; lint runs before tests.
-  lint:
+  # `run`: what the bare `prooft` runner (and optional `./push`) executes.
+  # Lint-only per GATE-019 (tests always run in CI). Host-only because Linux
+  # targets link native system GTK/WebKit (tauri-webview); other platforms run
+  # their own native lint workflows.
+  rust:
     stage: lint
-    run: [./lint]
+    run: [soldr, lint, rust, --host-only, --check]
     inputs: ["crates/**", "dylints/**", "src/**", "ci/**", "tests/**", "examples/**", "demo/**", "vscode-plugin/**", ".github/workflows/_lint.yml", Cargo.toml, Cargo.lock, rust-toolchain.toml, pyproject.toml, uv.lock, setup.py, MANIFEST.in, README.md, LICENSE, lint, push, ci-attestations.yml]
-  test:
-    stage: test
-    run: [uv, run, --no-project, python, ci/attest_test.py]
-    inputs: ["crates/**", "dylints/**", "src/**", "ci/**", "tests/**", "examples/**", "demo/**", "vscode-plugin/**", ".github/workflows/**", Cargo.toml, Cargo.lock, rust-toolchain.toml, pyproject.toml, uv.lock, setup.py, MANIFEST.in, README.md, LICENSE, lint, test, push, ci-attestations.yml]
 gates:
-  general/linux-x64/lint: {lane: lint}
-  rust/all/fmt: {lane: lint}
-  rust/x86_64-unknown-linux-gnu/clippy: {lane: lint}
-  rust/x86_64-unknown-linux-gnu/dylint: {lane: lint}
-  rust/x86_64-unknown-linux-gnu/test: {lane: test}
-  python/linux-x64/test: {lane: test}
+  rust/all/lint: {lane: rust}
 jobs:
-  linux-x86-lint.yml:call: [general/linux-x64/lint, rust/all/fmt, rust/x86_64-unknown-linux-gnu/clippy, rust/x86_64-unknown-linux-gnu/dylint]
-  linux-x86-lint.yml:unit: [rust/x86_64-unknown-linux-gnu/test, python/linux-x64/test]
+  linux-x86-lint.yml:call: [rust/all/lint]
