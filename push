@@ -1,14 +1,20 @@
 #!/usr/bin/env python
-"""Publish this branch through the prooft runner (forge-ci/ci.yml GATE-014).
+"""Optional client-side accelerator: publish this branch via prooft (GATE-014).
 
-Lint first, `--test` adds the test lane, then a lease push and the PR are opened or reused.
+Plain `git push` is always allowed; CI runs lint automatically when unattested.
+When paired with a Forge CI worker, enables `SOLDR_REMOTE_BUILD=1` for offload.
 """
 
 import os
 import sys
+from pathlib import Path
 
 from ci.prooft_verify import PROOFT_SOURCE, require_attesting_host
 
 require_attesting_host()
+
+soldr_home = Path(os.environ.get("SOLDR_HOME") or Path.home() / ".soldr")
+if (soldr_home / "forge-ci-registration").is_file():
+    os.environ.setdefault("SOLDR_REMOTE_BUILD", "1")
 
 os.execvp("uvx", ["uvx", "--from", PROOFT_SOURCE, "prooft", "--push", *sys.argv[1:]])

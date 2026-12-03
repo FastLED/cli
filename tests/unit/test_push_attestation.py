@@ -84,8 +84,23 @@ def test_push_is_a_thin_python_delegate():
     assert len(code) <= 25
 
 
-def test_policy_runs_lint_before_tests():
+def test_push_exports_remote_build_when_paired(delegate, monkeypatch, tmp_path):
+    import os
+
+    monkeypatch.setenv("SOLDR_HOME", str(tmp_path))
+    monkeypatch.delenv("SOLDR_REMOTE_BUILD", raising=False)
+    delegate()
+    assert "SOLDR_REMOTE_BUILD" not in os.environ
+
+    (tmp_path / "forge-ci-registration").write_text("paired\n", encoding="utf-8")
+    delegate()
+    assert os.environ.get("SOLDR_REMOTE_BUILD") == "1"
+
+
+def test_policy_attests_lint_only_via_soldr():
     lanes: dict[str, dict[str, str]] = {}
+    gates: dict[str, str] = {}
+    jobs: dict[str, str] = {}
     section = lane = None
     for line in POLICY.read_text().splitlines():
         if not line.strip() or line.lstrip().startswith("#"):
@@ -98,13 +113,19 @@ def test_policy_runs_lint_before_tests():
         elif section == "lanes" and lane:
             key, _, value = line.strip().partition(":")
             lanes[lane][key] = value.strip()
-    assert lanes["lint"]["stage"] == "lint"
-    assert lanes["lint"]["run"] == "[./lint]"
-    assert lanes["test"]["stage"] == "test"
-    assert lanes["test"]["run"] == (
-        "[uv, run, --no-project, python, ci/attest_test.py]"
-    )
-    assert list(lanes) == ["lint", "test"]
+        elif section == "gates":
+            key, _, value = line.strip().partition(":")
+            gates[key] = value.strip()
+        elif section == "jobs":
+            key, _, value = line.strip().partition(": ")
+            jobs[key] = value.strip()
+    # GATE-019: lint-only attestation via soldr; never stage: test or test gates.
+    assert list(lanes) == ["rust"]
+    assert lanes["rust"]["stage"] == "lint"
+    assert "soldr" in lanes["rust"]["run"]
+    assert all(spec.get("stage") != "test" for spec in lanes.values())
+    assert gates == {"rust/all/lint": "{lane: rust}"}
+    assert jobs == {"linux-x86-lint.yml:call": "[rust/all/lint]"}
 
 
 def test_verifier_shares_pin_and_uses_base_policy(monkeypatch):

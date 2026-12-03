@@ -7,7 +7,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 PROOFT_SOURCE = (
-    "git+https://github.com/forge-ci/prooft@cf897d4a49735c880c22c5994f5c95ac63a2d352"
+    "git+https://github.com/forge-ci/prooft@a129070b29dfc05fddd4efe39fb151e584c03451"
 )
 
 

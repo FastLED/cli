@@ -61,14 +61,12 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y -qq libgtk-3-dev libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev
 
-      - uses: zackees/setup-soldr@v0 # v0.9.82 or later (floating major)
+      - uses: forge-ci/setup-soldr@v0
         id: soldr
         env:
           GITHUB_TOKEN: ${{ github.token }}
         with:
-          # No soldr version pin: keep in lockstep with _build.yml so all jobs
-          # resolve the same soldr/zccache version and share warm caches
-          # (see the pin rationale comment in _build.yml and #158).
+          version: "0.9.65"
           # cache-preset: foundation expands to build-cache: true +
           # target-cache: false + cargo-registry-cache: false +
           # prebuild-deps: soldr-cook (setup-soldr v0.9.17+, #251).
@@ -78,11 +76,10 @@ jobs:
           cache-key-suffix: ${{ inputs.runs-on }}-native
           linker: platform-default
           toolchain-file: rust-toolchain.toml
-          # `./lint` runs `soldr cargo clippy --workspace --all-targets`
-          # (dev/debug profile). Cook in debug so its prebuilt deps share the
-          # compile-cache key with the clippy compile; the default `--release`
-          # cook is zero-reuse here and only bloats the build-cache
-          # (setup-soldr#235).
+          # `soldr lint` / `./lint` run clippy under the dev/debug profile.
+          # Cook in debug so its prebuilt deps share the compile-cache key with
+          # clippy; the default `--release` cook is zero-reuse here and only
+          # bloats the build-cache (setup-soldr#235).
           prebuild-deps-flags: ""
           # Native dylint caching: caches cargo-dylint/dylint-link binaries and
           # the dylint driver dir, exposing dylint-cache-hit so we can skip the
@@ -101,7 +98,7 @@ jobs:
 
       - name: Lint with Dylint
         if: inputs.run-dylint
-        run: ./lint
+        run: soldr lint rust --host-only --check
       - name: Lint without Dylint
         if: ${{ !inputs.run-dylint }}
         run: ./lint --skip-dylint
