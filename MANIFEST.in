@@ -6,7 +6,7 @@ include rust-toolchain.toml
 include requirements.testing.txt
 include src/fastled/assets/localhost.pem
 include src/fastled/assets/localhost-key.pem
-recursive-include src/fastled/frontend *.ts *.js *.css *.html *.json *.d.ts *.h *.ttf *.map
+recursive-include src/fastled/frontend *.ts *.tsx *.js *.mjs *.css *.html *.json *.d.ts *.h *.ttf *.map
 recursive-include crates/fastled-cli *.rs *.toml *.json *.ico *.png *.html
 prune src/fastled/bin
 recursive-include src/fastled/frontend/vendor/xterm LICENSE.* README.md

@@ -167,6 +167,8 @@ pub(crate) fn primary_schema() -> kernal_api::command::Command {
         .version(env!("CARGO_PKG_VERSION"))
         .optional_positional("directory", ValueKind::string())
         .option(OptionSpec::value("serve-dir", ValueKind::string()).help("Serve an existing directory without compiling."))
+        .option(OptionSpec::value("viewer-width", ValueKind::u32()).help("Initial viewer window width in logical pixels (default: 1280)."))
+        .option(OptionSpec::value("viewer-height", ValueKind::u32()).help("Initial viewer window height in logical pixels (default: 860)."))
         .option(OptionSpec::value("terminal-cmd", ValueKind::string()).help("Run this command in the browser terminal instead of a shell (e.g. an agent)."))
         .option(OptionSpec::value("terminal-keep-alive-secs", ValueKind::string()).help("Seconds a disconnected terminal session stays reattachable (default 120 with --terminal-cmd, 0 without)."))
         .option(OptionSpec::value("init", ValueKind::string()).optional_value("__init__").help("Initialize a sketch; without a value uses the default example."))
@@ -280,6 +282,8 @@ pub(crate) fn presentation_help(arguments: &[OsString]) -> String {
         .collect::<Vec<_>>();
     let value_options = [
         "--serve-dir",
+        "--viewer-width",
+        "--viewer-height",
         "--init",
         "--link",
         "--test-wait-secs",
@@ -366,10 +370,24 @@ where
         Some("static") | None => LinkMode::Static,
         Some(_) => return Err("invalid link mode".to_owned()),
     };
+    let viewer_width = parsed.u32("viewer-width");
+    if let Some(width) = viewer_width {
+        if !(320..=16384).contains(&width) {
+            return Err("--viewer-width must be between 320 and 16384".to_owned());
+        }
+    }
+    let viewer_height = parsed.u32("viewer-height");
+    if let Some(height) = viewer_height {
+        if !(240..=16384).contains(&height) {
+            return Err("--viewer-height must be between 240 and 16384".to_owned());
+        }
+    }
     Ok(Cli {
         command: None,
         directory: string("directory"),
         serve_dir: string("serve-dir"),
+        viewer_width,
+        viewer_height,
         terminal_cmd: string("terminal-cmd"),
         terminal_keep_alive_secs: string("terminal-keep-alive-secs"),
         init: string("init"),
@@ -435,6 +453,10 @@ pub(crate) struct Cli {
 
     /// Serve an existing directory without compiling a sketch.
     pub(crate) serve_dir: Option<String>,
+    /// Initial viewer window width in logical pixels (default: 1280).
+    pub(crate) viewer_width: Option<u32>,
+    /// Initial viewer window height in logical pixels (default: 860).
+    pub(crate) viewer_height: Option<u32>,
     /// Command the browser terminal runs instead of a shell (#254).
     pub(crate) terminal_cmd: Option<String>,
     /// Seconds a disconnected terminal session stays reattachable (#254).

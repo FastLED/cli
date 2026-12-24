@@ -700,6 +700,50 @@ fn spawn_line_reader<R: std::io::Read + Send + 'static>(
 /// Run a build tool with piped stdout/stderr, forwarding each output line to
 /// `log` as it arrives so callers can mirror it to the terminal and the
 /// browser SSE stream in real time (#153).
+enum DirectCompileOutcome {
+    Succeeded,
+    /// `clang++` ran and reported a C++ compilation failure (e.g. user syntax
+    /// error). Do NOT re-run the same broken sketch through `em++` (#305).
+    CompileFailed(crate::error_compat::Error),
+    /// Direct clang could not be launched or `em++ --cflags` was unavailable;
+    /// fall back to `em++`.
+    Unavailable(String),
+}
+
+fn run_direct_clang_compile(
+    mut command: Command,
+    label: &str,
+    log: LogSink,
+) -> DirectCompileOutcome {
+    command.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = match command.spawn() {
+        Ok(child) => child,
+        Err(err) => return DirectCompileOutcome::Unavailable(format!("launch {label}: {err}")),
+    };
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut readers = Vec::new();
+    if let Some(stdout) = child.stdout.take() {
+        readers.push(spawn_line_reader(stdout, "stdout", tx.clone()));
+    }
+    if let Some(stderr) = child.stderr.take() {
+        readers.push(spawn_line_reader(stderr, "stderr", tx.clone()));
+    }
+    drop(tx);
+    for (line, stream) in rx {
+        log(&line, stream);
+    }
+    for reader in readers {
+        let _ = reader.join();
+    }
+    match child.wait() {
+        Ok(status) if status.success() => DirectCompileOutcome::Succeeded,
+        Ok(status) => DirectCompileOutcome::CompileFailed(crate::error_compat::error!(
+            "{label} failed with {status}"
+        )),
+        Err(err) => DirectCompileOutcome::Unavailable(format!("wait for {label}: {err}")),
+    }
+}
+
 fn run_status(mut command: Command, label: &str, log: LogSink) -> Result<()> {
     command.stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut child = command.spawn().with_context(|| format!("launch {label}"))?;
@@ -1745,33 +1789,39 @@ fn compile_sketch(
         &format!("[WASM] Compiling sketch: {}", wrapper.display()),
         "stdout",
     );
-    let direct_result = if let Some(backend_flags) = direct_backend_flags {
+    let direct_outcome = if let Some(backend_flags) = direct_backend_flags {
         let mut command = command_with_env(&tools.clangpp, tools);
         command
             .current_dir(fastled_dir)
             .args(backend_flags)
             .args(direct_clang_compile_args(&args));
-        run_status(command, "clang++ sketch compile", log)
+        run_direct_clang_compile(command, "clang++ sketch compile", log)
     } else {
-        Err(crate::error_compat::error!(
-            "{}",
-            direct_cflags_error.unwrap_or_else(|| "em++ --cflags unavailable".to_string())
-        ))
+        DirectCompileOutcome::Unavailable(
+            direct_cflags_error.unwrap_or_else(|| "em++ --cflags unavailable".to_string()),
+        )
     };
-    if let Err(direct_error) = direct_result {
-        log(
-            &format!(
-                "[WASM] Direct clang compile unavailable ({direct_error:#}); falling back to em++"
-            ),
-            "stderr",
-        );
-        fs::remove_file(&staging_object).ok();
-        let mut command = command_with_env(&tools.python, tools);
-        command
-            .current_dir(fastled_dir)
-            .arg(&tools.empp)
-            .args(&args);
-        run_status(command, "em++ sketch compile fallback", log)?;
+    match direct_outcome {
+        DirectCompileOutcome::Succeeded => {}
+        DirectCompileOutcome::CompileFailed(compile_error) => {
+            fs::remove_file(&staging_object).ok();
+            return Err(compile_error);
+        }
+        DirectCompileOutcome::Unavailable(reason) => {
+            log(
+                &format!(
+                    "[WASM] Direct clang compile unavailable ({reason}); falling back to em++"
+                ),
+                "stderr",
+            );
+            fs::remove_file(&staging_object).ok();
+            let mut command = command_with_env(&tools.python, tools);
+            command
+                .current_dir(fastled_dir)
+                .arg(&tools.empp)
+                .args(&args);
+            run_status(command, "em++ sketch compile fallback", log)?;
+        }
     }
     dynamic_cache::write_metadata(staging.path(), &object_fingerprint, &["sketch.o"])?;
     dynamic_cache::publish_staging(staging, &object_entry)?;

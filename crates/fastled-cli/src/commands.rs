@@ -6,7 +6,42 @@ use std::future::{poll_fn, Future};
 use std::io::Write;
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
+
+#[cfg(unix)]
+static SIGTERM_RECEIVED: AtomicBool = AtomicBool::new(false);
+
+#[cfg(unix)]
+extern "C" fn handle_sigterm(_sig: std::ffi::c_int) {
+    SIGTERM_RECEIVED.store(true, Ordering::Release);
+}
+
+#[cfg(unix)]
+fn install_sigterm_handler() {
+    extern "C" {
+        fn signal(sig: std::ffi::c_int, handler: extern "C" fn(std::ffi::c_int)) -> usize;
+    }
+    const SIGTERM: std::ffi::c_int = 15;
+    SIGTERM_RECEIVED.store(false, Ordering::Release);
+    unsafe {
+        signal(SIGTERM, handle_sigterm);
+    }
+}
+
+#[cfg(not(unix))]
+fn install_sigterm_handler() {}
+
+fn sigterm_received() -> bool {
+    #[cfg(unix)]
+    {
+        SIGTERM_RECEIVED.load(Ordering::Acquire)
+    }
+    #[cfg(not(unix))]
+    {
+        false
+    }
+}
 use std::task::Poll;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -106,7 +141,12 @@ pub(crate) fn compile_and_serve(dir: &str, cli: &Cli) -> ExitCode {
         let url = format!("http://{addr}");
         println!("Serving at {url}");
 
-        let mut viewer = match viewer::launch_tauri_viewer(&url) {
+        install_sigterm_handler();
+        let mut viewer = match viewer::launch_tauri_viewer_sized(
+            &url,
+            cli.viewer_width,
+            cli.viewer_height,
+        ) {
             Ok(process) => process,
             Err(e) => {
                 eprintln!("fastled: Tauri viewer failed: {e:#}");
@@ -126,6 +166,10 @@ pub(crate) fn compile_and_serve(dir: &str, cli: &Cli) -> ExitCode {
 
         let success =
             run_native_compile_streaming(cli, &sketch_dir, cli.purge, &tx, &debug_symbols);
+        if sigterm_received() {
+            println!("\nReceived SIGTERM; shutting down.");
+            return ExitCode::from(143);
+        }
         report_build_outcome(&output_dir, &tx, success, !cli.no_app);
 
         // --- Watch mode ---------------------------------------------------------
@@ -170,6 +214,11 @@ pub(crate) fn compile_and_serve(dir: &str, cli: &Cli) -> ExitCode {
                     tick.as_mut().poll(context).map(|()| None)
                 }).await
             };
+            if sigterm_received() {
+                println!("\nReceived SIGTERM; shutting down.");
+                watch_exit = ExitCode::from(143);
+                break;
+            }
             if let Some(interrupted) = interrupted {
                 watch_exit = match interrupted {
                     Ok(()) => ExitCode::from(130),
@@ -400,6 +449,11 @@ pub(crate) fn compile_and_test(dir: &str, cli: &Cli) -> ExitCode {
         }
 
         let url = format!("http://{addr}/#fastled-test-token={test_token}");
+        install_sigterm_handler();
+        if sigterm_received() {
+            eprintln!("fastled: production test interrupted");
+            return test_exit(TestOutcome::Interrupted);
+        }
         let mut viewer = match viewer::launch_tauri_test_viewer(&url) {
             Ok(process) => process,
             Err(error) => {
@@ -455,6 +509,10 @@ pub(crate) fn compile_and_test(dir: &str, cli: &Cli) -> ExitCode {
                     return test_exit(TestOutcome::Interrupted);
                 }
                 TestWake::Liveness => {
+                    if sigterm_received() {
+                        eprintln!("fastled: production test interrupted");
+                        return test_exit(TestOutcome::Interrupted);
+                    }
                     if !viewer.is_alive() {
                         eprintln!("fastled: test viewer exited before completing");
                         return test_exit(TestOutcome::Failure);
@@ -819,7 +877,12 @@ pub(crate) fn run_native_just_compile(cli: &Cli, dir: &str) -> ExitCode {
 ///
 /// This replaces the Flask-based `--serve-dir` implementation with a native
 /// Rust server, eliminating the Python/Flask dependency for this code path.
-pub(crate) fn serve_directory(dir: &str, launch_viewer: bool) -> ExitCode {
+pub(crate) fn serve_directory(
+    dir: &str,
+    launch_viewer: bool,
+    viewer_width: Option<u32>,
+    viewer_height: Option<u32>,
+) -> ExitCode {
     let path = PathBuf::from(dir);
     if !path.is_dir() {
         eprintln!("fastled: --serve-dir path does not exist: {dir}");
@@ -861,8 +924,9 @@ pub(crate) fn serve_directory(dir: &str, launch_viewer: bool) -> ExitCode {
         println!("Serving {dir} at {url}");
         println!("Press Ctrl+C to stop...");
 
+        install_sigterm_handler();
         let viewer = if launch_viewer {
-            match viewer::launch_tauri_viewer(&url) {
+            match viewer::launch_tauri_viewer_sized(&url, viewer_width, viewer_height) {
                 Ok(process) => Some(process),
                 Err(e) => {
                     eprintln!("fastled: Tauri viewer failed: {e:#}");
@@ -873,13 +937,19 @@ pub(crate) fn serve_directory(dir: &str, launch_viewer: bool) -> ExitCode {
             None
         };
 
+        let mut serve_exit = ExitCode::SUCCESS;
         match viewer {
             Some(mut viewer) => {
-                // Exit on Ctrl+C or when the viewer window is closed.
+                // Exit on Ctrl+C, SIGTERM, or when the viewer window is closed.
                 let ctrl_c = rt.wait_for_interrupt();
                 let mut ctrl_c = std::pin::pin!(ctrl_c);
                 loop {
-                    if async_engine::timeout(std::time::Duration::from_secs(1), &mut ctrl_c)
+                    if sigterm_received() {
+                        println!("\nReceived SIGTERM; shutting down.");
+                        serve_exit = ExitCode::from(143);
+                        break;
+                    }
+                    if async_engine::timeout(std::time::Duration::from_millis(150), &mut ctrl_c)
                         .await
                         .is_ok()
                     {
@@ -893,12 +963,26 @@ pub(crate) fn serve_directory(dir: &str, launch_viewer: bool) -> ExitCode {
                 }
             }
             None => {
-                // Headless serve has no viewer to watch; run until Ctrl+C.
-                rt.wait_for_interrupt().await.ok();
-                println!("\nShutting down...");
+                // Headless serve has no viewer to watch; run until Ctrl+C or SIGTERM.
+                let ctrl_c = rt.wait_for_interrupt();
+                let mut ctrl_c = std::pin::pin!(ctrl_c);
+                loop {
+                    if sigterm_received() {
+                        println!("\nReceived SIGTERM; shutting down.");
+                        serve_exit = ExitCode::from(143);
+                        break;
+                    }
+                    if async_engine::timeout(std::time::Duration::from_millis(150), &mut ctrl_c)
+                        .await
+                        .is_ok()
+                    {
+                        println!("\nShutting down...");
+                        break;
+                    }
+                }
             }
         }
-        ExitCode::SUCCESS
+        serve_exit
     })
 }
 

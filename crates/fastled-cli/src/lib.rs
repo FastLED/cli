@@ -141,7 +141,12 @@ pub fn run() -> ExitCode {
 
     // Handle serve-dir modes natively with the Rust HTTP server.
     if let Some((serve_dir, launch_viewer)) = serve_dir_request(&cli) {
-        return commands::serve_directory(serve_dir, launch_viewer);
+        return commands::serve_directory(
+            serve_dir,
+            launch_viewer,
+            cli.viewer_width,
+            cli.viewer_height,
+        );
     }
 
     if cli.install {
@@ -303,6 +308,8 @@ mod tests {
             command: None,
             directory: None,
             serve_dir: None,
+            viewer_width: None,
+            viewer_height: None,
             terminal_cmd: None,
             terminal_keep_alive_secs: None,
             init: None,

@@ -715,6 +715,7 @@ async fn route(state: &AppState, request: Request) -> Reply {
         path.as_str(),
         "/dwarfsource"
             | "/viewer-log"
+            | "/open-external"
             | "/test-ready"
             | "/test-sleep"
             | "/viewer-screenshot"
@@ -765,6 +766,7 @@ async fn route(state: &AppState, request: Request) -> Reply {
         "/" => serve_index(state).await,
         "/build-stream" => build_stream(state),
         "/dwarfsource" => dwarf_source(state, &request).await,
+        "/open-external" => open_external_url(state, &request),
         "/debug/source-roots" => debug_source_roots(state),
         "/test-sleep" => test_sleep(state, &request).await,
         "/viewer-screenshot" => viewer_screenshot(state, &request).await,
@@ -808,6 +810,170 @@ async fn route(state: &AppState, request: Request) -> Reply {
         }
         _ => serve_file(state, path.strip_prefix('/').unwrap_or(&path)).await,
     }
+}
+
+fn validate_external_https_url(raw: &str) -> Result<String, &'static str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 2048 {
+        return Err("URL is empty or too long");
+    }
+    if !trimmed.starts_with("https://") {
+        return Err("only https:// URLs may be opened externally");
+    }
+    if trimmed.chars().any(|c| {
+        c.is_control()
+            || c.is_whitespace()
+            || matches!(
+                c,
+                '"' | '\'' | '`' | '\\' | '<' | '>' | '^' | '|' | '{' | '}'
+            )
+    }) {
+        return Err("URL contains invalid or unsafe characters");
+    }
+    let rest = &trimmed["https://".len()..];
+    let host = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if host.is_empty()
+        || host.contains('@')
+        || host.starts_with('-')
+        || host.starts_with('.')
+        || host.contains("..")
+    {
+        return Err("URL has an invalid host");
+    }
+    Ok(trimmed.to_string())
+}
+
+fn spawn_os_browser(url: &str) -> std::io::Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        let mut child = std::process::Command::new("xdg-open")
+            .arg(url)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()?;
+        let _ = std::thread::Builder::new()
+            .name("fastled-open-external-reaper".into())
+            .spawn(move || {
+                let _ = child.wait();
+            });
+        Ok(())
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let mut child = std::process::Command::new("open")
+            .arg(url)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()?;
+        let _ = std::thread::Builder::new()
+            .name("fastled-open-external-reaper".into())
+            .spawn(move || {
+                let _ = child.wait();
+            });
+        Ok(())
+    }
+    #[cfg(target_os = "windows")]
+    {
+        // Invoke ShellExecuteW directly without cmd.exe so query strings such
+        // as `&` never undergo shell metacharacter interpretation (#305).
+        use std::os::windows::ffi::OsStrExt;
+        #[link(name = "shell32")]
+        extern "system" {
+            fn ShellExecuteW(
+                hwnd: *mut std::ffi::c_void,
+                lp_operation: *const u16,
+                lp_file: *const u16,
+                lp_parameters: *const u16,
+                lp_directory: *const u16,
+                n_show_cmd: i32,
+            ) -> isize;
+        }
+        const SW_SHOWNORMAL: i32 = 1;
+        let op: Vec<u16> = std::ffi::OsStr::new("open")
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let target: Vec<u16> = std::ffi::OsStr::new(url)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        // SAFETY: `op` and `target` are NUL-terminated UTF-16 buffers valid for the call.
+        let rc = unsafe {
+            ShellExecuteW(
+                std::ptr::null_mut(),
+                op.as_ptr(),
+                target.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                SW_SHOWNORMAL,
+            )
+        };
+        if rc <= 32 {
+            return Err(std::io::Error::other(format!(
+                "ShellExecuteW failed with code {rc}"
+            )));
+        }
+        Ok(())
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+    {
+        let _ = url;
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "external browser launch is unsupported on this OS",
+        ))
+    }
+}
+
+fn open_external_url(state: &AppState, request: &Request) -> Reply {
+    // Enforce same-origin + JSON content-type so arbitrary cross-origin pages
+    // cannot CSRF-trigger OS browser launches (#305).
+    let origin = request
+        .header("origin")
+        .and_then(|value| std::str::from_utf8(value).ok());
+    let host = request
+        .header("host")
+        .and_then(|value| std::str::from_utf8(value).ok());
+    if origin != Some(state.terminal_origin.as_str())
+        || host != state.terminal_origin.strip_prefix("http://")
+    {
+        return empty(403);
+    }
+    let content_type = request
+        .header("content-type")
+        .and_then(|value| std::str::from_utf8(value).ok())
+        .unwrap_or("");
+    if !content_type
+        .to_ascii_lowercase()
+        .starts_with("application/json")
+    {
+        return text(415, "Content-Type must be application/json");
+    }
+    let body = match std::str::from_utf8(request.body()) {
+        Ok(body) => body.trim(),
+        Err(_) => return text(400, "invalid UTF-8 body"),
+    };
+    let candidate = match json::parse(body.as_bytes()) {
+        Ok(Value::ObjectMembers(members)) => members
+            .into_iter()
+            .find_map(|(key, value)| match (key.as_str(), value) {
+                ("url", Value::String(url)) => Some(url),
+                _ => None,
+            })
+            .unwrap_or_default(),
+        _ => return text(400, "invalid JSON payload"),
+    };
+    let url = match validate_external_https_url(&candidate) {
+        Ok(url) => url,
+        Err(reason) => return text(400, reason),
+    };
+    if let Err(err) = spawn_os_browser(&url) {
+        eprintln!("fastled: failed to open external URL {url}: {err}");
+        return text(500, format!("failed to launch browser: {err}"));
+    }
+    empty(204)
 }
 
 fn mime_for_path(path: &str) -> &'static str {
@@ -989,6 +1155,19 @@ mod tests {
 
     fn empty_handle() -> DebugSymbolHandle {
         Arc::new(RwLock::new(None))
+    }
+
+    #[test]
+    fn validate_external_https_url_rejects_unsafe_inputs() {
+        assert_eq!(
+            validate_external_https_url("https://ledmapper.com/"),
+            Ok("https://ledmapper.com/".to_string())
+        );
+        assert!(validate_external_https_url("http://example.com").is_err());
+        assert!(validate_external_https_url("javascript:alert(1)").is_err());
+        assert!(validate_external_https_url("file:///etc/passwd").is_err());
+        assert!(validate_external_https_url("https://evil.com\nfoo").is_err());
+        assert!(validate_external_https_url("https://-flag.example.com").is_err());
     }
 
     #[test]
@@ -2000,6 +2179,88 @@ mod tests {
                 )
                 .await;
                 assert_eq!(resp.status(), 400);
+            });
+    }
+
+    #[test]
+    fn validate_external_https_url_checks_scheme_and_characters() {
+        assert!(validate_external_https_url("https://github.com/FastLED/FastLED?a=1&b=2").is_ok());
+        assert!(validate_external_https_url("http://example.com").is_err());
+        assert!(validate_external_https_url("javascript:alert(1)").is_err());
+        assert!(validate_external_https_url("file:///etc/passwd").is_err());
+        assert!(validate_external_https_url("https://example.com/\"bad").is_err());
+        assert!(validate_external_https_url("https://example.com/|cmd").is_err());
+        assert!(validate_external_https_url("https://user@example.com").is_err());
+        assert!(validate_external_https_url("https://-flag.example.com").is_err());
+    }
+
+    #[test]
+    fn open_external_enforces_same_origin_and_json_content_type() {
+        kernal_api::async_engine::RuntimeBuilder::current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .run(async {
+                let dir = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
+                let handle: DebugSymbolHandle = Arc::new(RwLock::new(None));
+                let addr = start_server(
+                    dir.path().to_path_buf(),
+                    dir.path().to_path_buf(),
+                    0,
+                    None,
+                    handle,
+                    None,
+                )
+                .await
+                .unwrap();
+                async_engine::sleep(std::time::Duration::from_millis(50)).await;
+
+                // Missing Origin header -> 403
+                let body = r#"{"url":"https://github.com/FastLED/FastLED"}"#;
+                let resp = raw_http(
+                    addr,
+                    format!(
+                        "POST /open-external HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    ),
+                )
+                .await;
+                assert!(resp.starts_with("HTTP/1.1 403"), "{resp}");
+
+                // Wrong Origin -> 403
+                let resp = raw_http(
+                    addr,
+                    format!(
+                        "POST /open-external HTTP/1.1\r\nHost: {addr}\r\nOrigin: https://evil.example\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    ),
+                )
+                .await;
+                assert!(resp.starts_with("HTTP/1.1 403"), "{resp}");
+
+                // Same-origin non-JSON content-type -> 415
+                let plain = "https://github.com/FastLED/FastLED";
+                let resp = raw_http(
+                    addr,
+                    format!(
+                        "POST /open-external HTTP/1.1\r\nHost: {addr}\r\nOrigin: http://{addr}\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{plain}",
+                        plain.len()
+                    ),
+                )
+                .await;
+                assert!(resp.starts_with("HTTP/1.1 415"), "{resp}");
+
+                // Same-origin JSON with non-HTTPS scheme -> 400 (does not spawn browser)
+                let bad_url = r#"{"url":"http://example.com"}"#;
+                let resp = raw_http(
+                    addr,
+                    format!(
+                        "POST /open-external HTTP/1.1\r\nHost: {addr}\r\nOrigin: http://{addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{bad_url}",
+                        bad_url.len()
+                    ),
+                )
+                .await;
+                assert!(resp.starts_with("HTTP/1.1 400"), "{resp}");
             });
     }
 }
