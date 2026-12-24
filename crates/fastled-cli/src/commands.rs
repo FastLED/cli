@@ -6,6 +6,7 @@ use std::future::{poll_fn, Future};
 use std::io::Write;
 use std::path::PathBuf;
 use std::process::ExitCode;
+#[cfg(unix)]
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 
