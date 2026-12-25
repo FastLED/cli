@@ -886,18 +886,38 @@ fn fastled_venv_executable(fastled_dir: &Path, program: &str) -> Option<PathBuf>
     (candidate.is_file() && candidate.is_absolute()).then_some(candidate)
 }
 
-pub(crate) fn resolve_fastled_python(fastled_dir: &Path) -> Result<PathBuf> {
-    let mut roots = vec![fastled_dir.to_path_buf()];
+/// Checkouts whose uv environment may be used: the selected one first, then
+/// the shared cache.
+fn environment_roots(fastled_dir: Option<&Path>) -> Vec<PathBuf> {
+    let mut roots: Vec<PathBuf> = fastled_dir.map(Path::to_path_buf).into_iter().collect();
     if let Ok(root) = fastled_root() {
         roots.push(root.join("cache").join("fl").join("repo"));
         roots.push(root.join("cache").join("fastled-master"));
     }
-    for root in roots {
-        if let Some(python) = fastled_venv_executable(&root, "python") {
-            return Ok(python);
-        }
+    roots
+}
+
+/// The first environment that has both tools. A build uses this pair, so that
+/// Python and Node never come from different environments.
+fn complete_environment(roots: &[PathBuf]) -> Option<&PathBuf> {
+    roots.iter().find(|root| {
+        fastled_venv_executable(root, "python").is_some()
+            && fastled_venv_executable(root, "node").is_some()
+    })
+}
+
+fn environment_executable(roots: &[PathBuf], program: &str) -> Option<PathBuf> {
+    complete_environment(roots)
+        .into_iter()
+        .chain(roots)
+        .find_map(|root| fastled_venv_executable(root, program))
+}
+
+pub(crate) fn resolve_fastled_python(fastled_dir: &Path) -> Result<PathBuf> {
+    match environment_executable(&environment_roots(Some(fastled_dir)), "python") {
+        Some(python) => Ok(python),
+        None => resolve_managed_python(),
     }
-    resolve_managed_python()
 }
 
 /// Resolve Node from the FastLED uv environment before considering the
@@ -911,23 +931,10 @@ pub(crate) fn resolve_managed_node(fastled_dir: Option<&Path>) -> Result<PathBuf
         }
     }
 
-    let mut roots = Vec::new();
-    if let Some(fastled_dir) = fastled_dir {
-        roots.push(fastled_dir.to_path_buf());
-    }
-    if let Ok(root) = fastled_root() {
-        roots.push(root.join("cache").join("fl").join("repo"));
-        roots.push(root.join("cache").join("fastled-master"));
-    }
-    for root in roots {
-        let candidate = if cfg!(windows) {
-            root.join(".venv").join("Scripts").join("node.exe")
-        } else {
-            root.join(".venv").join("bin").join("node")
-        };
-        if let Some(path) = absolute_executable(&candidate) {
-            return Ok(path);
-        }
+    if let Some(path) = environment_executable(&environment_roots(fastled_dir), "node")
+        .and_then(|node| absolute_executable(&node))
+    {
+        return Ok(path);
     }
 
     executable_from_path("node")
@@ -942,17 +949,8 @@ pub(crate) fn ensure_fastled_uv_environment(fastled_dir: &Path) -> Result<()> {
     // checkout or shared cache roots so outside-repo builds do not install a
     // second 130-package `.venv` when mirroring `fastled-master` into `fl/repo`
     // (#305).
-    let mut candidate_roots = vec![fastled_dir.to_path_buf()];
-    if let Ok(root) = fastled_root() {
-        candidate_roots.push(root.join("cache").join("fl").join("repo"));
-        candidate_roots.push(root.join("cache").join("fastled-master"));
-    }
-    for root in &candidate_roots {
-        if fastled_venv_executable(root, "python").is_some()
-            && fastled_venv_executable(root, "node").is_some()
-        {
-            return Ok(());
-        }
+    if complete_environment(&environment_roots(Some(fastled_dir))).is_some() {
+        return Ok(());
     }
     if !fastled_dir.join("pyproject.toml").is_file() {
         // Older pinned FastLED releases predate the uv project. They can still
@@ -2345,11 +2343,46 @@ mod tests {
         fs::create_dir_all(&venv_bin).unwrap();
         let venv_python = venv_bin.join("python");
         symlink(&base_python, &venv_python).unwrap();
+        // A complete environment, so that this user's own cache is not used.
+        fs::write(venv_bin.join("node"), "node").unwrap();
 
         assert_eq!(
             resolve_fastled_python(&temp.path().join("FastLED")).unwrap(),
             venv_python
         );
+    }
+
+    #[test]
+    fn python_and_node_come_from_the_same_environment() {
+        let temp = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
+        let install = |root: &str, programs: &[&str]| {
+            let bin = temp.path().join(root).join(if cfg!(windows) {
+                ".venv/Scripts"
+            } else {
+                ".venv/bin"
+            });
+            fs::create_dir_all(&bin).unwrap();
+            for program in programs {
+                let suffix = if cfg!(windows) { ".exe" } else { "" };
+                fs::write(bin.join(format!("{program}{suffix}")), "").unwrap();
+            }
+            temp.path().join(root)
+        };
+        let partial = install("selected", &["python"]);
+        let complete = install("cache", &["python", "node"]);
+        let roots = [partial.clone(), complete.clone()];
+
+        assert!(environment_executable(&roots, "python")
+            .unwrap()
+            .starts_with(&complete));
+        assert!(environment_executable(&roots, "node")
+            .unwrap()
+            .starts_with(&complete));
+        // Without a complete one, use what there is.
+        assert!(environment_executable(&roots[..1], "python")
+            .unwrap()
+            .starts_with(&partial));
+        assert_eq!(environment_executable(&roots[..1], "node"), None);
     }
 
     #[cfg(unix)]
