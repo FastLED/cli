@@ -671,7 +671,11 @@ fn test_compile_command(
     command
         .arg(sketch_dir)
         .arg("--just-compile")
-        .arg("--no-interactive");
+        .arg("--no-interactive")
+        // It opens no viewer, so a bad size must not fail it: this process has
+        // already resolved the size, and a flag may have overridden these.
+        .env_remove("FASTLED_VIEWER_WIDTH")
+        .env_remove("FASTLED_VIEWER_HEIGHT");
     if cli.debug {
         command.arg("--debug");
     } else if cli.release {
@@ -1029,6 +1033,17 @@ pub(crate) fn run_internal_dwarf_smoke(cli: &Cli) -> ExitCode {
 
 #[cfg(test)]
 mod capability_tests {
+    #[test]
+    fn test_compilation_ignores_the_viewer_size_environment() {
+        let cli = crate::cli::primary_cli_from(["fastled", "sketch", "--test"]).unwrap();
+        let command = super::test_compile_command(&cli, std::path::Path::new("sketch")).unwrap();
+        for name in ["FASTLED_VIEWER_WIDTH", "FASTLED_VIEWER_HEIGHT"] {
+            assert!(command
+                .get_envs()
+                .any(|(key, value)| key == name && value.is_none()));
+        }
+    }
+
     #[test]
     fn test_capability_preserves_32_byte_lowercase_hex_wire_format() {
         kernal_api::async_engine::RuntimeBuilder::current_thread()
