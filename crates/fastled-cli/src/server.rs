@@ -488,12 +488,15 @@ fn build_stream(state: &AppState) -> Reply {
     Response::event_stream(stream, std::time::Duration::from_secs(15))
 }
 
-fn test_request_authorized(test: &TestServerOptions, request: &Request) -> bool {
+fn bearer_token(request: &Request) -> Option<&str> {
     request
         .header("authorization")
         .and_then(|value| std::str::from_utf8(value).ok())
         .and_then(|value| value.strip_prefix("Bearer "))
-        .is_some_and(|value| value == test.token)
+}
+
+fn test_request_authorized(test: &TestServerOptions, request: &Request) -> bool {
+    bearer_token(request).is_some_and(|value| value == test.token)
 }
 
 fn required_query(request: &Request, name: &str) -> std::io::Result<String> {
@@ -929,7 +932,8 @@ fn spawn_os_browser(url: &str) -> std::io::Result<()> {
 
 fn open_external_url(state: &AppState, request: &Request) -> Reply {
     // Enforce same-origin + JSON content-type so arbitrary cross-origin pages
-    // cannot CSRF-trigger OS browser launches (#305).
+    // cannot CSRF-trigger OS browser launches (#305). Another local program can
+    // forge both headers, so also require the token of the running viewer.
     let origin = request
         .header("origin")
         .and_then(|value| std::str::from_utf8(value).ok());
@@ -939,6 +943,9 @@ fn open_external_url(state: &AppState, request: &Request) -> Reply {
     if origin != Some(state.terminal_origin.as_str())
         || host != state.terminal_origin.strip_prefix("http://")
     {
+        return empty(403);
+    }
+    if !bearer_token(request).is_some_and(crate::viewer::LinkPermit::allows) {
         return empty(403);
     }
     let content_type = request
@@ -2195,7 +2202,7 @@ mod tests {
     }
 
     #[test]
-    fn open_external_enforces_same_origin_and_json_content_type() {
+    fn open_external_needs_the_running_viewer_same_origin_and_json() {
         kernal_api::async_engine::RuntimeBuilder::current_thread()
             .enable_all()
             .build()
@@ -2215,12 +2222,35 @@ mod tests {
                 .unwrap();
                 async_engine::sleep(std::time::Duration::from_millis(50)).await;
 
+                // An http:// link reaches the scheme check (400) only if the
+                // caller was accepted, and can never open a browser.
+                let link = |token: &str| {
+                    let body = r#"{"url":"http://example.com"}"#;
+                    format!(
+                        "POST /open-external HTTP/1.1\r\nHost: {addr}\r\nOrigin: http://{addr}\r\n{token}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                };
+                let good = "Authorization: Bearer viewer-token\r\n";
+
+                // No viewer is running -> 403, whatever the headers say
+                let resp = raw_http(addr, link(good)).await;
+                assert!(resp.starts_with("HTTP/1.1 403"), "{resp}");
+
+                let permit = crate::viewer::LinkPermit::grant("viewer-token".to_string());
+                let resp = raw_http(addr, link("")).await;
+                assert!(resp.starts_with("HTTP/1.1 403"), "{resp}");
+                let resp = raw_http(addr, link("Authorization: Bearer other\r\n")).await;
+                assert!(resp.starts_with("HTTP/1.1 403"), "{resp}");
+                let resp = raw_http(addr, link(good)).await;
+                assert!(resp.starts_with("HTTP/1.1 400"), "{resp}");
+
                 // Missing Origin header -> 403
                 let body = r#"{"url":"https://github.com/FastLED/FastLED"}"#;
                 let resp = raw_http(
                     addr,
                     format!(
-                        "POST /open-external HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        "POST /open-external HTTP/1.1\r\nHost: {addr}\r\n{good}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                         body.len()
                     ),
                 )
@@ -2231,7 +2261,7 @@ mod tests {
                 let resp = raw_http(
                     addr,
                     format!(
-                        "POST /open-external HTTP/1.1\r\nHost: {addr}\r\nOrigin: https://evil.example\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        "POST /open-external HTTP/1.1\r\nHost: {addr}\r\nOrigin: https://evil.example\r\n{good}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                         body.len()
                     ),
                 )
@@ -2243,7 +2273,7 @@ mod tests {
                 let resp = raw_http(
                     addr,
                     format!(
-                        "POST /open-external HTTP/1.1\r\nHost: {addr}\r\nOrigin: http://{addr}\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{plain}",
+                        "POST /open-external HTTP/1.1\r\nHost: {addr}\r\nOrigin: http://{addr}\r\n{good}Content-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{plain}",
                         plain.len()
                     ),
                 )
@@ -2256,13 +2286,18 @@ mod tests {
                 let resp = raw_http(
                     addr,
                     format!(
-                        "POST /open-external HTTP/1.1\r\nHost: {addr}\r\nOrigin: http://{addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{bad_url}",
+                        "POST /open-external HTTP/1.1\r\nHost: {addr}\r\nOrigin: http://{addr}\r\n{good}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{bad_url}",
                         bad_url.len()
                     ),
                 )
                 .await;
                 assert!(resp.starts_with("HTTP/1.1 400"), "{resp}");
                 assert!(!resp.contains("invalid JSON payload"), "{resp}");
+
+                // The viewer has exited -> 403
+                drop(permit);
+                let resp = raw_http(addr, link(good)).await;
+                assert!(resp.starts_with("HTTP/1.1 403"), "{resp}");
             });
     }
 }

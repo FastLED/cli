@@ -240,7 +240,9 @@ pub(crate) fn compile_and_serve(dir: &str, cli: &Cli) -> ExitCode {
             &url,
             cli.viewer_width,
             cli.viewer_height,
-        ) {
+        )
+        .await
+        {
             Ok(process) => process,
             Err(e) => {
                 eprintln!("fastled: Tauri viewer failed: {e:#}");
@@ -1029,7 +1031,7 @@ pub(crate) fn serve_directory(
 
         install_sigterm_handler();
         let mut viewer = if launch_viewer {
-            match viewer::launch_tauri_viewer_sized(&url, viewer_width, viewer_height) {
+            match viewer::launch_tauri_viewer_sized(&url, viewer_width, viewer_height).await {
                 Ok(process) => Some(process),
                 Err(e) => {
                     eprintln!("fastled: Tauri viewer failed: {e:#}");

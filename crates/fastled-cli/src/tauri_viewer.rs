@@ -381,8 +381,11 @@ const TEST_RUNTIME_SCRIPT: &str = r#"
 /// and forwards them to the FastLED server's `/open-external` endpoint so they
 /// open in the user's default OS browser instead of triggering WebKit's popup
 /// rejection (#305).
+///
+/// The token stays inside this script, which runs in the main frame only.
 const EXTERNAL_LINK_SCRIPT: &str = r#"
 (() => {
+  const token = 'FASTLED_LINK_TOKEN';
   window.__fastled_cli_host = true;
   document.addEventListener('click', (event) => {
     const target = event.target && event.target.closest ? event.target.closest('a[href]') : null;
@@ -392,7 +395,7 @@ const EXTERNAL_LINK_SCRIPT: &str = r#"
     event.preventDefault();
     fetch('/open-external', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + token },
       body: JSON.stringify({ url: href })
     }).catch(() => {});
   }, true);
@@ -412,13 +415,20 @@ const WINDOWS_ZOOM_SCRIPT: &str = r#"
 })();
 "#;
 
-fn bootstrap_source(test_runtime: bool, windows: bool) -> String {
+/// `link_token` lets this viewer open links; see `LinkPermit` in `viewer.rs`.
+fn bootstrap_source(test_runtime: bool, windows: bool, link_token: &str) -> String {
     let mut source = String::new();
     if test_runtime {
         source.push_str(TEST_CAPABILITY_SCRIPT);
     }
     source.push_str(LOG_FORWARD_SCRIPT);
-    source.push_str(EXTERNAL_LINK_SCRIPT);
+    // Only our own hex token may become part of the script.
+    let link_token = if link_token.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        link_token
+    } else {
+        ""
+    };
+    source.push_str(&EXTERNAL_LINK_SCRIPT.replace("FASTLED_LINK_TOKEN", link_token));
     if test_runtime {
         source.push_str(TEST_RUNTIME_SCRIPT);
     }
@@ -667,6 +677,7 @@ fn run_viewer(options: ViewerOptions) -> Result<(), String> {
     let bootstrap = WebviewPageBootstrap::new(&bootstrap_source(
         options.inject_test_runtime,
         cfg!(target_os = "windows"),
+        &std::env::var(fastled_cli::viewer::LINK_TOKEN_ENV).unwrap_or_default(),
     ))
     .map_err(|error| error.to_string())?;
     // No runtime worker threads exist while the kernel prepares Linux graphics
@@ -740,17 +751,20 @@ mod tests {
 
     #[test]
     fn bootstrap_preserves_product_order_and_platform_policy() {
-        let test = bootstrap_source(true, false);
+        let links = EXTERNAL_LINK_SCRIPT.replace("FASTLED_LINK_TOKEN", "c0ffee");
+        assert!(links.contains("const token = 'c0ffee';"));
+        let test = bootstrap_source(true, false, "c0ffee");
         assert!(test.starts_with(TEST_CAPABILITY_SCRIPT));
         assert_eq!(
             test,
-            format!("{TEST_CAPABILITY_SCRIPT}{LOG_FORWARD_SCRIPT}{EXTERNAL_LINK_SCRIPT}{TEST_RUNTIME_SCRIPT}")
+            format!("{TEST_CAPABILITY_SCRIPT}{LOG_FORWARD_SCRIPT}{links}{TEST_RUNTIME_SCRIPT}")
         );
         assert_eq!(
-            bootstrap_source(false, false),
-            format!("{LOG_FORWARD_SCRIPT}{EXTERNAL_LINK_SCRIPT}")
+            bootstrap_source(false, false, "c0ffee"),
+            format!("{LOG_FORWARD_SCRIPT}{links}")
         );
-        let windows = bootstrap_source(true, true);
+        assert!(bootstrap_source(false, false, "'; alert(1); '").contains("const token = '';"));
+        let windows = bootstrap_source(true, true, "c0ffee");
         assert_eq!(windows, format!("{test}{WINDOWS_ZOOM_SCRIPT}"));
         assert!(WINDOWS_ZOOM_SCRIPT.contains("kernalWindow.initialScaleFactor"));
         assert!(WINDOWS_ZOOM_SCRIPT.contains("0.92 / scale"));

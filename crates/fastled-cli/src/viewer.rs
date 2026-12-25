@@ -134,6 +134,39 @@ pub struct ViewerLaunchOptions {
 
 const MAX_STDERR_LINES: usize = 64;
 
+/// Hands the viewer its [`LinkPermit`] token. Not an argument: other users of
+/// this computer can read those.
+pub const LINK_TOKEN_ENV: &str = "FASTLED_VIEWER_LINK_TOKEN";
+
+static LINK_TOKEN: Mutex<Option<String>> = Mutex::new(None);
+
+/// Lets the holder of one token open links in the user's browser, for as long
+/// as this value exists. The running viewer owns it.
+pub(crate) struct LinkPermit(());
+
+impl LinkPermit {
+    pub(crate) fn grant(token: String) -> Self {
+        *LINK_TOKEN.lock().expect("link token mutex poisoned") = Some(token);
+        Self(())
+    }
+
+    pub(crate) fn allows(token: &str) -> bool {
+        LINK_TOKEN
+            .lock()
+            .expect("link token mutex poisoned")
+            .as_deref()
+            .is_some_and(|granted| crate::terminal::constant_time_eq(granted, token))
+    }
+}
+
+impl Drop for LinkPermit {
+    fn drop(&mut self) {
+        if let Ok(mut token) = LINK_TOKEN.lock() {
+            *token = None;
+        }
+    }
+}
+
 /// The kernel owns native containment and process-handle lifetimes.
 pub struct ViewerProcess {
     child: SpawnedChild,
@@ -141,6 +174,7 @@ pub struct ViewerProcess {
     stderr_thread: Option<std::thread::JoinHandle<()>>,
     exited: bool,
     stderr_reported: bool,
+    link_permit: Option<LinkPermit>,
 }
 
 impl ViewerProcess {
@@ -179,6 +213,7 @@ impl ViewerProcess {
             Ok(None) => true,
             Ok(Some(code)) => {
                 self.exited = true;
+                self.link_permit = None;
                 self.finish_stderr();
                 if code != 0 && !self.stderr_reported {
                     self.stderr_reported = true;
@@ -191,6 +226,7 @@ impl ViewerProcess {
             }
             Err(_) => {
                 self.exited = true;
+                self.link_permit = None;
                 false
             }
         }
@@ -302,14 +338,18 @@ fn viewer_command(binary: &Path, url: &str, options: ViewerLaunchOptions) -> Com
 /// reloads on build completion); pointing it at a directory or `fastled://`
 /// path regresses to a dead "Not Found" page (issues #151/#160).
 pub fn launch_tauri_viewer(url: &str) -> Result<ViewerProcess> {
-    launch_tauri_viewer_with_launch_options(url, ViewerLaunchOptions::default())
+    launch_tauri_viewer_with_launch_options(url, ViewerLaunchOptions::default(), None)
 }
 
-pub fn launch_tauri_viewer_sized(
+/// Launch the viewer of a normal session, which may open links in the browser.
+pub async fn launch_tauri_viewer_sized(
     url: &str,
     width: Option<u32>,
     height: Option<u32>,
 ) -> Result<ViewerProcess> {
+    let link_token = crate::terminal::mint_token()
+        .await
+        .context("create viewer link token")?;
     launch_tauri_viewer_with_launch_options(
         url,
         ViewerLaunchOptions {
@@ -317,6 +357,7 @@ pub fn launch_tauri_viewer_sized(
             height,
             inject_test_runtime: false,
         },
+        Some(link_token),
     )
 }
 
@@ -332,12 +373,14 @@ pub(crate) fn launch_tauri_test_viewer(
             height,
             inject_test_runtime: true,
         },
+        None,
     )
 }
 
 fn launch_tauri_viewer_with_launch_options(
     url: &str,
     options: ViewerLaunchOptions,
+    link_token: Option<String>,
 ) -> Result<ViewerProcess> {
     if !url.starts_with("http://") && !url.starts_with("https://") {
         crate::error_compat::bail!(
@@ -349,6 +392,8 @@ fn launch_tauri_viewer_with_launch_options(
         find_tauri_viewer().context("fastled binary not found; cannot launch Tauri viewer")?;
 
     let mut command = viewer_command(&binary, url, options);
+    command.env(LINK_TOKEN_ENV, link_token.as_deref().unwrap_or_default());
+    let link_permit = link_token.map(LinkPermit::grant);
     let stdio = SpawnStdio {
         stdin: StdioSource::Null,
         stdout: StdioSource::Null,
@@ -369,6 +414,7 @@ fn launch_tauri_viewer_with_launch_options(
         stderr_thread,
         exited: false,
         stderr_reported: false,
+        link_permit,
     })
 }
 
@@ -590,6 +636,7 @@ mod tests {
             stderr_thread: None,
             exited: false,
             stderr_reported: false,
+            link_permit: None,
         };
 
         assert!(
@@ -633,6 +680,7 @@ mod tests {
             stderr_thread,
             exited: false,
             stderr_reported: false,
+            link_permit: None,
         };
 
         let started = std::time::Instant::now();
