@@ -873,7 +873,7 @@ async fn route(state: &AppState, request: Request) -> Reply {
                 return empty(403);
             }
             if path == "/viewer-log" {
-                if body.len() > MAX_VIEWER_LOG_BYTES {
+                if state.test.is_none() && body.len() > MAX_VIEWER_LOG_BYTES {
                     return empty(413);
                 }
                 for line in body.lines().map(printable) {
@@ -1787,6 +1787,26 @@ mod tests {
             rx.recv().await,
             Some(TestEvent::ScreenshotSaved { name, .. }) if name == "frame-0"
         ));
+
+        // `--test-exit-on-error` reads these lines, so a test gets them all.
+        let mut log = "log: x\n".repeat(MAX_VIEWER_LOG_BYTES / 7 + 1);
+        log.push_str("error: late");
+        let response = http_request(
+            HttpMethod::Post,
+            &format!("http://{addr}/viewer-log"),
+            &[("Authorization", "Bearer test-token")],
+            log.as_bytes(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.status(), 204);
+        loop {
+            match rx.try_recv() {
+                Ok(TestEvent::ViewerLog(line)) if line == "error: late" => break,
+                Ok(_) => {}
+                other => panic!("the late error line is missing: {other:?}"),
+            }
+        }
 
         // A persistence error must remain a product failure, never a saved
         // event. Turn this test's temporary output into a directory to force it.

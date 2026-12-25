@@ -38,8 +38,8 @@ const LOG_FORWARD_SCRIPT: &str = concat!(
     try {
       const token = window.__fastled_test_token || sessionStorage.getItem('fastled.terminal.run');
       const headers = token ? { 'Authorization': 'Bearer ' + token } : {};
-      // The server accepts 64 KiB; one UTF-16 unit is at most 3 bytes.
-      const body = line.slice(0, 21000);
+      // Outside a test the server accepts 64 KiB; one UTF-16 unit is at most 3 bytes.
+      const body = window.__fastled_test_token ? line : line.slice(0, 21000);
       const request = fetch('/viewer-log', { method: 'POST', headers, body }).catch(() => {});
       pending.add(request);
       request.finally(() => pending.delete(request));
@@ -792,6 +792,9 @@ mod tests {
         assert!(LOG_FORWARD_SCRIPT.contains("/viewer-log"));
         assert!(LOG_FORWARD_SCRIPT.contains("window.__fastled_test_token ||"));
         assert!(LOG_FORWARD_SCRIPT.contains("sessionStorage.getItem('fastled.terminal.run')"));
+        // A test needs every line for `--test-exit-on-error`.
+        assert!(LOG_FORWARD_SCRIPT
+            .contains("window.__fastled_test_token ? line : line.slice(0, 21000)"));
         assert!(LOG_FORWARD_SCRIPT.contains("unhandledrejection"));
         assert!(LOG_FORWARD_SCRIPT.contains("window.addEventListener('error'"));
     }
