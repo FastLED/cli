@@ -669,6 +669,41 @@ fn direct_clang_cflags(
     Ok(flags)
 }
 
+/// Build tools running now, so that a shutdown can stop them.
+static RUNNING_CHILDREN: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
+
+/// Lists a build tool in [`RUNNING_CHILDREN`]. Drop it before waiting for the
+/// child: once reaped, the process ID may belong to something else.
+struct RunningChild(u32);
+
+impl RunningChild {
+    fn register(pid: u32) -> Self {
+        if let Ok(mut running) = RUNNING_CHILDREN.lock() {
+            running.push(pid);
+        }
+        Self(pid)
+    }
+}
+
+impl Drop for RunningChild {
+    fn drop(&mut self) {
+        if let Ok(mut running) = RUNNING_CHILDREN.lock() {
+            running.retain(|pid| *pid != self.0);
+        }
+    }
+}
+
+/// Ask every running build tool to stop, which makes the build fail soon after.
+#[cfg(unix)]
+pub(crate) fn stop_running_children() {
+    // Holding the lock keeps the listed children unreaped while signalling.
+    if let Ok(running) = RUNNING_CHILDREN.lock() {
+        for pid in running.iter() {
+            crate::viewer::send_sigterm(*pid, false);
+        }
+    }
+}
+
 fn spawn_line_reader<R: std::io::Read + Send + 'static>(
     reader: R,
     stream: &'static str,
@@ -721,6 +756,7 @@ fn run_direct_clang_compile(
         Err(err) => return DirectCompileOutcome::Unavailable(format!("launch {label}: {err}")),
     };
     let (tx, rx) = std::sync::mpsc::channel();
+    let running = RunningChild::register(child.id());
     let mut readers = Vec::new();
     if let Some(stdout) = child.stdout.take() {
         readers.push(spawn_line_reader(stdout, "stdout", tx.clone()));
@@ -735,6 +771,7 @@ fn run_direct_clang_compile(
     for reader in readers {
         let _ = reader.join();
     }
+    drop(running);
     match child.wait() {
         Ok(status) if status.success() => DirectCompileOutcome::Succeeded,
         Ok(status) => DirectCompileOutcome::CompileFailed(crate::error_compat::error!(
@@ -748,6 +785,7 @@ fn run_status(mut command: Command, label: &str, log: LogSink) -> Result<()> {
     command.stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut child = command.spawn().with_context(|| format!("launch {label}"))?;
     let (tx, rx) = std::sync::mpsc::channel();
+    let running = RunningChild::register(child.id());
     let mut readers = Vec::new();
     if let Some(stdout) = child.stdout.take() {
         readers.push(spawn_line_reader(stdout, "stdout", tx.clone()));
@@ -762,6 +800,7 @@ fn run_status(mut command: Command, label: &str, log: LogSink) -> Result<()> {
     for reader in readers {
         let _ = reader.join();
     }
+    drop(running);
     let status = child.wait().with_context(|| format!("wait for {label}"))?;
     if !status.success() {
         bail!("{label} failed with {status}");

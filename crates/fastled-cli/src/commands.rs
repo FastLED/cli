@@ -61,6 +61,64 @@ async fn wait_for_shutdown<E>(
     }
 }
 
+/// Run a build, which blocks, without letting it hold up a shutdown (#304).
+///
+/// After SIGTERM, `stop_build` is called until the build returns. If that takes
+/// too long, for example because a compiler ignores the request, `give_up` runs.
+#[cfg(unix)]
+fn build_until_sigterm<T>(
+    build: impl FnOnce() -> T,
+    stop_build: impl Fn() + Send,
+    give_up: impl FnOnce() + Send,
+) -> T {
+    const POLL: std::time::Duration = std::time::Duration::from_millis(50);
+    const GRACE: std::time::Duration = std::time::Duration::from_millis(1500);
+    std::thread::scope(|scope| {
+        // Dropped when the build returns or panics, which ends the watcher.
+        let (_running, finished) = std::sync::mpsc::channel::<()>();
+        scope.spawn(move || {
+            let mut stopping_since = None;
+            while finished.recv_timeout(POLL) == Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
+                if !sigterm_received() {
+                    continue;
+                }
+                stop_build();
+                if stopping_since.get_or_insert_with(Instant::now).elapsed() >= GRACE {
+                    give_up();
+                    return;
+                }
+            }
+        });
+        build()
+    })
+}
+
+/// [`run_native_compile_streaming`], stopped promptly by SIGTERM.
+fn compile_for_viewer(
+    cli: &Cli,
+    sketch_dir: &std::path::Path,
+    force_clean: bool,
+    tx: &async_engine::BroadcastSender<String>,
+    debug_symbols: &server::DebugSymbolHandle,
+    viewer: &viewer::ViewerProcess,
+) -> bool {
+    let build = || run_native_compile_streaming(cli, sketch_dir, force_clean, tx, debug_symbols);
+    #[cfg(unix)]
+    {
+        let viewer_pid = viewer.pid();
+        build_until_sigterm(build, crate::wasm_build::stop_running_children, move || {
+            println!("\nReceived SIGTERM; shutting down.");
+            viewer::send_sigterm(viewer_pid, true);
+            std::process::exit(143);
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = viewer;
+        build()
+    }
+}
+
 fn sigterm_received() -> bool {
     #[cfg(unix)]
     {
@@ -194,7 +252,7 @@ pub(crate) fn compile_and_serve(dir: &str, cli: &Cli) -> ExitCode {
         announce_link_mode(cli, Some(&tx), false);
 
         let success =
-            run_native_compile_streaming(cli, &sketch_dir, cli.purge, &tx, &debug_symbols);
+            compile_for_viewer(cli, &sketch_dir, cli.purge, &tx, &debug_symbols, &viewer);
         if sigterm_received() {
             println!("\nReceived SIGTERM; shutting down.");
             return ExitCode::from(143);
@@ -231,8 +289,8 @@ pub(crate) fn compile_and_serve(dir: &str, cli: &Cli) -> ExitCode {
 
         loop {
             // Poll Ctrl+C first so its handler is registered before lazy key
-            // capture changes terminal modes. In-flight builds still finish
-            // before the next loop tick handles a pending interruption.
+            // capture changes terminal modes. An in-flight build still finishes
+            // before Ctrl+C is handled here; SIGTERM stops the build itself.
             let interrupted = {
                 let mut tick = std::pin::pin!(input_tick.tick());
                 poll_fn(|context| {
@@ -321,7 +379,7 @@ pub(crate) fn compile_and_serve(dir: &str, cli: &Cli) -> ExitCode {
                 );
 
                 let success =
-                    run_native_compile_streaming(cli, &sketch_dir, false, &tx, &debug_symbols);
+                    compile_for_viewer(cli, &sketch_dir, false, &tx, &debug_symbols, &viewer);
                 if report_build_outcome(&output_dir, &tx, success, !cli.no_app) {
                     println!("Recompilation successful!");
                 } else {
@@ -1063,11 +1121,101 @@ mod capability_tests {
 #[cfg(all(test, unix))]
 mod shutdown_tests {
     use super::*;
+    use std::sync::Mutex;
+
+    /// The received flag is process-wide, so these tests take turns.
+    static SIGTERM_FLAG: Mutex<()> = Mutex::new(());
+
+    /// Runs `build` after a SIGTERM; returns how often it was asked to stop,
+    /// and whether the watcher gave up on it.
+    fn stops_after_sigterm(build: impl FnOnce(&AtomicBool)) -> (usize, bool) {
+        let _turn = SIGTERM_FLAG
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let asked = std::sync::atomic::AtomicUsize::new(0);
+        let released = AtomicBool::new(false);
+        let gave_up = AtomicBool::new(false);
+        handle_sigterm(15);
+        build_until_sigterm(
+            || build(&released),
+            || {
+                asked.fetch_add(1, Ordering::AcqRel);
+                released.store(true, Ordering::Release);
+            },
+            || gave_up.store(true, Ordering::Release),
+        );
+        SIGTERM_RECEIVED.store(false, Ordering::Release);
+        (
+            asked.load(Ordering::Acquire),
+            gave_up.load(Ordering::Acquire),
+        )
+    }
+
+    fn wait_until(flag: impl Fn() -> bool, limit: std::time::Duration) {
+        let started = Instant::now();
+        while !flag() && started.elapsed() < limit {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn sigterm_stops_an_active_build() {
+        let started = Instant::now();
+        let (asked, gave_up) = stops_after_sigterm(|released| {
+            wait_until(
+                || released.load(Ordering::Acquire),
+                std::time::Duration::from_secs(30),
+            );
+        });
+        assert!(asked >= 1);
+        assert!(!gave_up);
+        assert!(started.elapsed() < std::time::Duration::from_secs(10));
+    }
+
+    #[test]
+    fn sigterm_gives_up_on_a_build_that_will_not_stop() {
+        let (asked, gave_up) =
+            stops_after_sigterm(|_| std::thread::sleep(std::time::Duration::from_secs(4)));
+        assert!(asked > 1);
+        assert!(gave_up);
+    }
+
+    #[test]
+    fn a_build_without_sigterm_is_left_alone() {
+        let _turn = SIGTERM_FLAG
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let result = build_until_sigterm(
+            || {
+                std::thread::sleep(std::time::Duration::from_millis(200));
+                7
+            },
+            || panic!("the build was asked to stop"),
+            || panic!("the build was abandoned"),
+        );
+        assert_eq!(result, 7);
+    }
+
+    /// The same request a real build tool gets: `sleep` ends early.
+    #[test]
+    fn a_stopped_build_tool_ends() {
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        let started = Instant::now();
+        viewer::send_sigterm(child.id(), false);
+        assert!(!child.wait().unwrap().success());
+        assert!(started.elapsed() < std::time::Duration::from_secs(10));
+    }
 
     /// A wait that only watches Ctrl+C keeps the server and viewer alive after
     /// SIGTERM (#306).
     #[test]
     fn sigterm_ends_the_wait_without_an_interrupt() {
+        let _turn = SIGTERM_FLAG
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
         let rt = async_engine::RuntimeBuilder::multi_thread()
             .enable_all()
             .build()
