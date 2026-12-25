@@ -160,6 +160,17 @@ impl ViewerProcess {
             .unwrap_or_default()
     }
 
+    /// Let the collector read what the viewer wrote last. A WebKit helper that
+    /// outlives the viewer keeps the pipe open, so do not wait for its end.
+    fn finish_stderr(&mut self) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+        if let Some(handle) = self.stderr_thread.take() {
+            while !handle.is_finished() && std::time::Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        }
+    }
+
     /// Probe liveness without blocking. Observation errors stop the CLI rather
     /// than allowing it to serve indefinitely after the viewer disappears.
     /// Surfaces any captured viewer stderr if the viewer exits with a non-zero
@@ -172,9 +183,7 @@ impl ViewerProcess {
             Ok(None) => true,
             Ok(Some(code)) => {
                 self.exited = true;
-                if let Some(handle) = self.stderr_thread.take() {
-                    let _ = handle.join();
-                }
+                self.finish_stderr();
                 if code != 0 && !self.stderr_reported {
                     self.stderr_reported = true;
                     eprintln!("fastled: viewer exited with code {code}");
