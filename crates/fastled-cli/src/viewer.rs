@@ -188,18 +188,29 @@ impl ViewerProcess {
     }
 }
 
-/// Send SIGTERM to an unreaped child, or to the process group it leads.
 #[cfg(unix)]
-pub(crate) fn send_sigterm(pid: u32, whole_group: bool) {
+#[derive(Clone, Copy)]
+pub(crate) enum StopSignal {
+    /// SIGTERM, which a process may ignore.
+    Ask = 15,
+    /// SIGKILL, which it cannot.
+    Force = 9,
+}
+
+/// Stop an unreaped child, or the process group it leads.
+#[cfg(unix)]
+pub(crate) fn stop_child(pid: u32, whole_group: bool, signal: StopSignal) {
     extern "C" {
         fn kill(pid: std::ffi::c_int, sig: std::ffi::c_int) -> std::ffi::c_int;
     }
-    const SIGTERM: std::ffi::c_int = 15;
     if let Ok(pid) = std::ffi::c_int::try_from(pid) {
         if pid > 1 {
             // SAFETY: `kill` takes plain integers and has no memory effects.
             unsafe {
-                kill(if whole_group { -pid } else { pid }, SIGTERM);
+                kill(
+                    if whole_group { -pid } else { pid },
+                    signal as std::ffi::c_int,
+                );
             }
         }
     }
@@ -215,7 +226,7 @@ impl Drop for ViewerProcess {
         // terminated cleanly on shutdown (#304). Only signal when unreaped so
         // a recycled PID is never signalled.
         #[cfg(unix)]
-        send_sigterm(self.child.id(), true);
+        stop_child(self.child.id(), true, StopSignal::Ask);
         let _ = self.child.kill();
     }
 }

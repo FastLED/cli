@@ -106,11 +106,16 @@ fn compile_for_viewer(
     #[cfg(unix)]
     {
         let viewer_pid = viewer.pid();
-        build_until_sigterm(build, crate::wasm_build::stop_running_children, move || {
-            println!("\nReceived SIGTERM; shutting down.");
-            viewer::send_sigterm(viewer_pid, true);
-            std::process::exit(143);
-        })
+        build_until_sigterm(
+            build,
+            || crate::wasm_build::stop_running_children(viewer::StopSignal::Ask),
+            move || {
+                println!("\nReceived SIGTERM; shutting down.");
+                crate::wasm_build::stop_running_children(viewer::StopSignal::Force);
+                viewer::stop_child(viewer_pid, true, viewer::StopSignal::Ask);
+                std::process::exit(143);
+            },
+        )
     }
     #[cfg(not(unix))]
     {
@@ -1196,17 +1201,28 @@ mod shutdown_tests {
         assert_eq!(result, 7);
     }
 
-    /// The same request a real build tool gets: `sleep` ends early.
     #[test]
-    fn a_stopped_build_tool_ends() {
-        let mut child = std::process::Command::new("sleep")
-            .arg("30")
+    fn a_build_tool_that_ignores_sigterm_is_forced_to_stop() {
+        use std::io::{BufRead, BufReader};
+        use std::os::unix::process::ExitStatusExt;
+
+        let mut child = std::process::Command::new("sh")
+            .args([
+                "-c",
+                "trap '' TERM; echo ready; while :; do sleep 0.1; done",
+            ])
+            .stdout(std::process::Stdio::piped())
             .spawn()
             .unwrap();
-        let started = Instant::now();
-        viewer::send_sigterm(child.id(), false);
-        assert!(!child.wait().unwrap().success());
-        assert!(started.elapsed() < std::time::Duration::from_secs(10));
+        let mut ready = String::new();
+        BufReader::new(child.stdout.take().unwrap())
+            .read_line(&mut ready)
+            .unwrap();
+        viewer::stop_child(child.id(), false, viewer::StopSignal::Ask);
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        assert!(child.try_wait().unwrap().is_none());
+        viewer::stop_child(child.id(), false, viewer::StopSignal::Force);
+        assert_eq!(child.wait().unwrap().signal(), Some(9));
     }
 
     /// A wait that only watches Ctrl+C keeps the server and viewer alive after

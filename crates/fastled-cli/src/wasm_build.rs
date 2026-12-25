@@ -693,13 +693,13 @@ impl Drop for RunningChild {
     }
 }
 
-/// Ask every running build tool to stop, which makes the build fail soon after.
+/// Stop every running build tool, which makes the build fail soon after.
 #[cfg(unix)]
-pub(crate) fn stop_running_children() {
+pub(crate) fn stop_running_children(signal: crate::viewer::StopSignal) {
     // Holding the lock keeps the listed children unreaped while signalling.
     if let Ok(running) = RUNNING_CHILDREN.lock() {
         for pid in running.iter() {
-            crate::viewer::send_sigterm(*pid, false);
+            crate::viewer::stop_child(*pid, false, signal);
         }
     }
 }
