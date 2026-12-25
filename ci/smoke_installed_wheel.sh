@@ -93,7 +93,7 @@ env -i \
     --test-screenshot="$SMOKE_ROOT/artifacts/screenmap.png" \
     --test-log="$SMOKE_ROOT/artifacts/viewer.log"
 grep -F "Asset 'data/probe.txt' sha256 verified" "$SMOKE_ROOT/artifacts/viewer.log"
-grep -F "All 1 filesystem asset(s) loaded completely before setup()." "$SMOKE_ROOT/artifacts/viewer.log"
+grep -F "1 embedded asset(s) loaded completely before setup()" "$SMOKE_ROOT/artifacts/viewer.log"
 # A header check would pass a blank canvas, which is exactly how #247 and
 # #250 failed. Require a real render.
 "$SMOKE_ROOT/venv/bin/python" "$GITHUB_WORKSPACE/ci/check_render.py" "$SMOKE_ROOT/artifacts/screenmap.png"

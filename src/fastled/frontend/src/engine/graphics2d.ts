@@ -76,6 +76,8 @@ function computeGroupBounds(group: ScreenMapGroup): ScreenMapBounds | null {
   };
 }
 
+const MAX_GRID_TEXELS = 2048 * 2048;
+
 export class GraphicsManager2D implements RendererBackend {
   private readonly canvas: HTMLCanvasElement | OffscreenCanvas;
   private gl: WebGLRenderingContext | null = null;
@@ -90,6 +92,7 @@ export class GraphicsManager2D implements RendererBackend {
   private gridHeight = 0;
   private screenMaps: ScreenMapDict = {};
   private globalBounds: ScreenMapBounds | null = null;
+  private maxGridSide = 1024;
   private boundsStale = true;
 
   constructor(canvas: HTMLCanvasElement | OffscreenCanvas) {
@@ -103,6 +106,16 @@ export class GraphicsManager2D implements RendererBackend {
       return;
     }
     this.gl = gl;
+    // The grid sizes both the texture and the canvas. Texture sides are rounded
+    // up to a power of two, so the limit must be one.
+    const viewport = gl.getParameter(gl.MAX_VIEWPORT_DIMS) as Int32Array;
+    const maxSide = Math.min(
+      gl.getParameter(gl.MAX_TEXTURE_SIZE) as number,
+      gl.getParameter(gl.MAX_RENDERBUFFER_SIZE) as number,
+      viewport[0],
+      viewport[1],
+    );
+    this.maxGridSide = 2 ** Math.floor(Math.log2(maxSide));
 
     const vs = this.compileShader(gl, gl.VERTEX_SHADER, VERTEX_SHADER_SRC);
     const fs = this.compileShader(gl, gl.FRAGMENT_SHADER, FRAGMENT_SHADER_SRC);
@@ -219,8 +232,9 @@ export class GraphicsManager2D implements RendererBackend {
     this.texData = new Uint8Array(targetW * targetH * 4);
 
     // Keep backing buffer crisp at 512px scale while NEVER touching canvas.style.
+    // Larger grids get one pixel per cell so NEAREST sampling skips no LED.
     const aspect = gridW / Math.max(1, gridH);
-    const backingBase = 512;
+    const backingBase = Math.max(512, gridW, gridH);
     this.canvas.width = aspect >= 1 ? backingBase : Math.max(64, Math.round(backingBase * aspect));
     this.canvas.height = aspect >= 1 ? Math.max(64, Math.round(backingBase / aspect)) : backingBase;
 
@@ -246,13 +260,23 @@ export class GraphicsManager2D implements RendererBackend {
 
     const spanX = Math.max(0, bounds.absMax[0] - bounds.absMin[0]);
     const spanY = Math.max(0, bounds.absMax[1] - bounds.absMin[1]);
-    // Map coordinates cleanly onto a discrete grid up to 1024px so strips >256
-    // LEDs keep distinct texels and 1D/single-LED layouts avoid empty rows.
-    const MAX_GRID = 1024;
-    const maxSpan = Math.max(spanX, spanY);
-    const scale = maxSpan + 1 > MAX_GRID ? (MAX_GRID - 1) / maxSpan : 1;
-    const gridW = Math.max(1, Math.min(MAX_GRID, Math.ceil(spanX * scale) + 1));
-    const gridH = Math.max(1, Math.min(MAX_GRID, Math.ceil(spanY * scale) + 1));
+    // One texel per coordinate, so long strips keep every LED distinct. Shrink
+    // only past the GPU's limits, or, by halving the longer texture side, for
+    // sparse 2D layouts whose per-frame upload would be too large.
+    let scale = Math.min(1, (this.maxGridSide - 1) / Math.max(1, spanX, spanY));
+    let gridW = 1;
+    let gridH = 1;
+    for (;;) {
+      // The epsilon keeps a rescaled span from rounding back up a whole cell.
+      gridW = Math.max(1, Math.ceil(spanX * scale - 1e-6) + 1);
+      gridH = Math.max(1, Math.ceil(spanY * scale - 1e-6) + 1);
+      const texW = nextPow2(gridW);
+      const texH = nextPow2(gridH);
+      if (texW * texH <= MAX_GRID_TEXELS) {
+        break;
+      }
+      scale = (Math.max(texW, texH) / 2 - 1) / (texW >= texH ? spanX : spanY);
+    }
     this.ensureTexture(gridW, gridH);
 
     const tex = this.texData;

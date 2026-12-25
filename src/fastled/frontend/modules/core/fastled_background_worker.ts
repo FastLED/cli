@@ -194,9 +194,8 @@ function refreshScreenMapsIfIncomplete(frameData: StripFrameData[]): void {
     applyScreenMaps(fetched);
     const remaining = findStripsMissingLayout(frameData, state.screenMaps);
     if (remaining.length < missing.length) {
-      console.log('[fastled] late screenmap recovered', {
-        recovered: missing.filter((id) => !remaining.includes(id)),
-      });
+      const recovered = missing.filter((id) => !remaining.includes(id));
+      workerLog('LOG', 'SCREENMAP', `[fastled] late screenmap recovered: ${recovered.join(', ')}`);
     }
   }
 }
@@ -244,12 +243,25 @@ function extractFrameData(): FrameDataWithMap | null {
   return frame;
 }
 
+const loggedAudioStages = new Set<string>();
+
+/** Mark each audio pipeline stage once; ci/wasm_audio_drag_drop_test.py waits for these. */
+function logAudioOnce(stage: string): void {
+  if (!loggedAudioStages.has(stage)) {
+    loggedAudioStages.add(stage);
+    console.log(stage);
+  }
+}
+
 function flushAudioSamples(): void {
   const wasm = state.wasm;
   if (!wasm || state.audioQueue.length === 0) {
     return;
   }
   const batch = state.audioQueue.splice(0, state.audioQueue.length);
+  if (!('_pushAudioSamples' in wasm)) {
+    return; // This sketch was built without audio input.
+  }
   for (const packet of batch) {
     const byteLen = packet.samples.byteLength;
     if (byteLen === 0) {
@@ -262,8 +274,7 @@ function flushAudioSamples(): void {
         ptr,
       );
       wasm.ccall('pushAudioSamples', null, ['number', 'number', 'number'], [ptr, packet.samples.length, packet.timestamp]);
-    } catch {
-      // Sketch may not export pushAudioSamples.
+      logAudioOnce('First audio sample flushed to WASM');
     } finally {
       wasm._free(ptr);
     }
@@ -365,6 +376,9 @@ function postFrameToMainThread(frameData: FrameDataWithMap): void {
       transfer.push(strip.pixel_data.buffer);
     }
   }
+  // screenMaps below carries layout changes; structured clone would otherwise
+  // copy the whole map with every frame and look like a new layout.
+  delete frameData.screenMap;
   const payload = {
     frameData,
     frameNumber: state.frameCount,
@@ -448,7 +462,8 @@ function stepFrame(now: number): void {
           const batch = state.pendingCaptures.splice(0, state.pendingCaptures.length);
           void captureCanvasPngNow().then(
             (res) => {
-              for (const req of batch) req.resolve(res);
+              // Each reply transfers its bytes, which detaches them for the others.
+              for (const req of batch) req.resolve({ ...res, bytes: res.bytes.slice(0) });
             },
             (err: unknown) => {
               const e = err instanceof Error ? err : new Error(String(err));
@@ -707,6 +722,7 @@ self.onmessage = async (event: MessageEvent<WorkerMessage>) => {
             state.audioQueue.shift();
           }
           state.audioQueue.push({ samples: new Int16Array(buf, 0, count), timestamp });
+          logAudioOnce('First audio sample buffered');
         }
         break;
       }

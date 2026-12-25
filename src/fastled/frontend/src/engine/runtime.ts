@@ -58,29 +58,82 @@ function detectCapabilities(): WorkerCapabilities {
   return { offscreenCanvas, sharedArrayBuffer, transferableObjects, webgl2 };
 }
 
-async function fetchJsonOptional<T>(url: string): Promise<T | null> {
+/** Deadline for one asset candidate, covering the response body as well as headers. */
+const ASSET_FETCH_TIMEOUT_MS = 30_000;
+
+interface AssetSource {
+  candidates: string[];
+  sha256?: string;
+  size?: number;
+}
+
+async function fetchWithDeadline<T>(
+  url: string,
+  init: RequestInit,
+  read: (resp: Response) => Promise<T>,
+): Promise<T | null> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), ASSET_FETCH_TIMEOUT_MS);
   try {
-    const resp = await fetch(url, { cache: 'no-store' });
-    if (!resp.ok) {
-      return null;
-    }
-    return (await resp.json()) as T;
+    const resp = await fetch(url, { ...init, signal: controller.signal });
+    return resp.ok ? await read(resp) : null;
   } catch {
     return null;
+  } finally {
+    clearTimeout(timer);
   }
 }
 
-async function fetchBytesWithFallback(candidates: string[]): Promise<Uint8Array | null> {
-  for (const url of candidates) {
-    try {
-      const resp = await fetch(url);
-      if (resp.ok) {
-        return new Uint8Array(await resp.arrayBuffer());
-      }
-    } catch {
-      // Try next candidate URL.
-    }
+function fetchJsonOptional<T>(url: string): Promise<T | null> {
+  return fetchWithDeadline(url, { cache: 'no-store' }, async (resp) => (await resp.json()) as T);
+}
+
+function reportAsset(level: 'log' | 'warn', message: string): void {
+  console[level](message);
+  engineStore.appendConsole('debug', level, message);
+}
+
+/** Returns why the bytes do not match the manifest's declaration, or null if they do. */
+async function findAssetMismatch(bytes: Uint8Array<ArrayBuffer>, source: AssetSource): Promise<string | null> {
+  if (source.size !== undefined && source.size !== bytes.byteLength) {
+    return `is incomplete: declared ${source.size} bytes, got ${bytes.byteLength}`;
   }
+  if (source.sha256 === undefined) {
+    return null;
+  }
+  // Fail closed: a pinned asset that cannot be checked (insecure origins have
+  // no SubtleCrypto) must not reach the sketch.
+  if (!globalThis.crypto?.subtle) {
+    return 'declares a sha256 but SubtleCrypto is unavailable';
+  }
+  const digest = new Uint8Array(await globalThis.crypto.subtle.digest('SHA-256', bytes));
+  const actual = Array.from(digest, (b) => b.toString(16).padStart(2, '0')).join('');
+  return actual === source.sha256.toLowerCase()
+    ? null
+    : `failed integrity check: declared ${source.sha256}, got ${actual}`;
+}
+
+async function fetchAsset(path: string, source: AssetSource): Promise<AssetManifestEntry | null> {
+  for (const url of source.candidates) {
+    const bytes = await fetchWithDeadline(url, {}, async (resp) => new Uint8Array(await resp.arrayBuffer()));
+    if (!bytes) {
+      reportAsset('warn', `Asset '${path}' could not be fetched from ${url}`);
+      continue;
+    }
+    const mismatch = await findAssetMismatch(bytes, source);
+    if (mismatch) {
+      reportAsset('warn', `Asset '${path}' from ${url} ${mismatch}`);
+      continue;
+    }
+    if (source.sha256 !== undefined) {
+      reportAsset('log', `Asset '${path}' sha256 verified`);
+    }
+    reportAsset('log', `File fetched: ${path}, size: ${bytes.byteLength}`);
+    return { path, size: bytes.byteLength, data: bytes };
+  }
+  const missing = `Asset '${path}' is unavailable; the sketch will see no such file`;
+  console.error(missing);
+  engineStore.appendConsole('serial', 'error', missing);
   return null;
 }
 
@@ -99,18 +152,22 @@ async function loadAssetEntries(): Promise<AssetManifestEntry[]> {
     fetchJsonOptional<
       | Array<{ path: string; size?: number }>
       | { files?: Array<{ path: string; size?: number }> }
-      | Record<string, { url?: string; fallback?: string; size?: number }>
+      | Record<string, { url?: string; fallback?: string; sha256?: string; size?: number }>
     >('./asset_manifest.json'),
   ]);
 
-  const byPath = new Map<string, string[]>();
+  const byPath = new Map<string, AssetSource>();
   const addLocalList = (list: Array<{ path: string; size?: number }>): void => {
     for (const item of list) {
       if (!item || typeof item.path !== 'string') continue;
       const cleanPath = item.path.replace(/^\/+/, '');
       if (!cleanPath) continue;
       if (!byPath.has(item.path)) {
-        byPath.set(item.path, [`./${cleanPath}`]);
+        const source: AssetSource = { candidates: [`./${cleanPath}`] };
+        if (typeof item.size === 'number') {
+          source.size = item.size;
+        }
+        byPath.set(item.path, source);
       }
     }
   };
@@ -129,7 +186,7 @@ async function loadAssetEntries(): Promise<AssetManifestEntry[]> {
     } else {
       for (const [assetPath, meta] of Object.entries(assetManifest)) {
         if (!assetPath || !meta || typeof meta !== 'object') continue;
-        const entry = meta as { url?: unknown; fallback?: unknown };
+        const entry = meta as { url?: unknown; fallback?: unknown; sha256?: unknown; size?: unknown };
         const candidates: string[] = [];
         if (typeof entry.url === 'string' && entry.url.trim()) {
           candidates.push(entry.url.trim());
@@ -142,7 +199,14 @@ async function loadAssetEntries(): Promise<AssetManifestEntry[]> {
           candidates.push(`./${cleanPath}`);
         }
         if (candidates.length > 0) {
-          byPath.set(assetPath, candidates);
+          const source: AssetSource = { candidates };
+          if (typeof entry.sha256 === 'string' && entry.sha256.trim()) {
+            source.sha256 = entry.sha256.trim();
+          }
+          if (typeof entry.size === 'number') {
+            source.size = entry.size;
+          }
+          byPath.set(assetPath, source);
         }
       }
     }
@@ -152,14 +216,8 @@ async function loadAssetEntries(): Promise<AssetManifestEntry[]> {
     return [];
   }
 
-  const loaded: AssetManifestEntry[] = [];
-  for (const [assetPath, candidates] of byPath.entries()) {
-    const bytes = await fetchBytesWithFallback(candidates);
-    if (bytes) {
-      loaded.push({ path: assetPath, size: bytes.byteLength, data: bytes });
-    }
-  }
-  return loaded;
+  const loaded = await Promise.all(Array.from(byPath, ([path, source]) => fetchAsset(path, source)));
+  return loaded.filter((entry): entry is AssetManifestEntry => entry !== null);
 }
 
 export class FastLEDRuntime {
@@ -179,11 +237,20 @@ export class FastLEDRuntime {
   private lastPerfEmit = 0;
   private disposed = false;
   private attaching = false;
+  /** True once every sketch file is in the WASM filesystem, so setup() may run. */
+  private assetsInstalled = false;
+  private lastWorkerError = '';
+  private readonly autoLoadedAudioUrls = new Map<string, string>();
   private queuedUiChanges: Record<string, UIValue> = {};
   private uiFlushRafId: number | null = null;
   private pendingMainFrame: Record<string, unknown> | null = null;
   private mainFrameRafId: number | null = null;
-  private readonly onPageHide = (): void => this.dispose();
+  private readonly onPageHide = (event: PageTransitionEvent): void => {
+    // A persisted page is frozen for back/forward restoration, worker included.
+    if (!event.persisted) {
+      this.dispose();
+    }
+  };
 
   constructor() {
     this.capabilities = detectCapabilities();
@@ -199,15 +266,6 @@ export class FastLEDRuntime {
       win.fastLEDWorkerManager = this;
       win.fastLEDRuntime = this;
       window.addEventListener('pagehide', this.onPageHide);
-
-      // Detect whether FastLED/cli hosts this page (injects meta tag, global flag,
-      // or ?terminal=1 query parameter).
-      const hasMeta = Boolean(document.querySelector('meta[name="fastled-terminal"][content="1"]'));
-      const hasFlag = Boolean(win.__fastled_cli_host);
-      const hasQuery = new URLSearchParams(window.location.search).get('terminal') === '1';
-      if (hasMeta || hasFlag || hasQuery) {
-        engineStore.setTerminalAvailable(true);
-      }
     }
   }
 
@@ -234,6 +292,7 @@ export class FastLEDRuntime {
       this.worker.onmessage = (event: MessageEvent<WorkerResponseMessage>) => this.handleWorkerMessage(event);
       this.worker.onerror = (event: ErrorEvent) => {
         const msg = event.message || 'FastLED worker error';
+        console.error(msg);
         engineStore.appendConsole('debug', 'error', msg);
         engineStore.setStatus('error', msg);
       };
@@ -296,6 +355,7 @@ export class FastLEDRuntime {
         });
         await this.sendMessageWithResponse({ type: 'load_files', payload: { files: payloadFiles } }, fileTransfer, 20_000);
         if (this.disposed) return;
+        reportAsset('log', `${assets.length} embedded asset(s) loaded completely before setup()`);
       }
 
       const currentState = engineStore.getSnapshot();
@@ -310,15 +370,21 @@ export class FastLEDRuntime {
         if (this.disposed) return;
       }
 
+      this.assetsInstalled = true;
       await this.sendMessageWithResponse({ type: 'start', payload: {} }, [], 20_000);
       if (this.disposed) return;
+      reportAsset('log', 'Sketch setup() completed');
       engineStore.setStatus('ready', null);
       engineStore.setRunning(true);
     } catch (error) {
       if (this.disposed) return;
       const message = error instanceof Error ? error.message : String(error);
+      console.error(`Startup failed: ${message}`);
       engineStore.appendConsole('debug', 'error', `Startup failed: ${message}`);
       engineStore.setStatus('error', message);
+      // A worker left alive would keep the transferred canvas, and could still
+      // finish setup() behind the error message.
+      this.releaseWorker('Startup failed');
     } finally {
       this.attaching = false;
     }
@@ -367,6 +433,7 @@ export class FastLEDRuntime {
         const text = String(data.payload?.text ?? '');
         if (text) {
           engineStore.appendConsole('serial', 'log', text);
+          console.log(text);
         }
         break;
       }
@@ -374,6 +441,7 @@ export class FastLEDRuntime {
         const text = String(data.payload?.text ?? '');
         if (text) {
           engineStore.appendConsole('serial', 'error', text);
+          console.warn(text);
         }
         break;
       }
@@ -383,6 +451,7 @@ export class FastLEDRuntime {
         const mod = String(data.payload?.module ?? 'WORKER');
         const msg = String(data.payload?.message ?? '');
         engineStore.appendConsole('debug', level, `[${mod}] ${msg}`);
+        console[level](`[${mod}] ${msg}`);
         break;
       }
       case 'strip_added': {
@@ -397,6 +466,7 @@ export class FastLEDRuntime {
         const elements = data.payload?.elements as UIElement[] | undefined;
         if (Array.isArray(elements)) {
           engineStore.addUiElements(elements);
+          this.autoLoadAudio(elements);
         }
         break;
       }
@@ -438,10 +508,32 @@ export class FastLEDRuntime {
       case 'error': {
         const msg = String(data.payload?.message ?? data.error ?? 'Worker error');
         engineStore.appendConsole('debug', 'error', msg);
+        // A crashed sketch fails the same way on every frame; say so once.
+        if (msg !== this.lastWorkerError) {
+          this.lastWorkerError = msg;
+          console.error(`Worker error: ${msg}`);
+        }
         break;
       }
       default:
         break;
+    }
+  }
+
+  /** Start audio that the sketch itself supplied through `fl::UIAudio(name, url)`. */
+  private autoLoadAudio(elements: UIElement[]): void {
+    for (const element of elements) {
+      if (element?.type !== 'audio' || !element.url) continue;
+      const key = String(element.id);
+      if (this.autoLoadedAudioUrls.get(key) === element.url) continue;
+      // C++ takes one PCM stream for the whole sketch, so only one source can
+      // play. The first track, or whatever the user picked, keeps it.
+      if (this.audio.inUse) {
+        engineStore.appendConsole('debug', 'warn', `Audio is already in use; not loading ${element.url}`);
+        continue;
+      }
+      this.autoLoadedAudioUrls.set(key, element.url);
+      void this.audio.loadUrl(element.url);
     }
   }
 
@@ -531,7 +623,9 @@ export class FastLEDRuntime {
   };
 
   async setRunning(running: boolean): Promise<void> {
-    if (!this.worker || !this.isWorkerActive) {
+    // The first `start` runs setup(), once. Play must not get ahead of the files
+    // that setup() reads.
+    if (!this.worker || !this.assetsInstalled) {
       return;
     }
     try {
@@ -686,14 +780,19 @@ export class FastLEDRuntime {
     this.audio.dispose();
     this.mainRenderer?.dispose();
     this.mainRenderer = null;
+    this.releaseWorker('Runtime disposed');
+  }
+
+  private releaseWorker(reason: string): void {
     for (const entry of this.pending.values()) {
       clearTimeout(entry.timer);
-      entry.reject(new Error('Runtime disposed'));
+      entry.reject(new Error(reason));
     }
     this.pending.clear();
     this.worker?.terminate();
     this.worker = null;
     this.isWorkerActive = false;
+    this.assetsInstalled = false;
   }
 }
 
