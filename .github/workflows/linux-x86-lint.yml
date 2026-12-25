@@ -46,10 +46,12 @@ jobs:
       - name: Select pool or hosted
         id: select
         continue-on-error: true
-        uses: forge-ci/ci.yml/actions/pool-select@f8fc3b6771d6fb9ca5444d86e7a88ef04a3057b7
+        uses: forge-ci/ci.yml/actions/pool-select@dbe7551a381fc67dc0bbbf6c01d13574fc32a9f8
         with:
           labels: ${{ vars.FORGE_POOL_LABELS }}
+          onboarded-labels: ${{ vars.FORGE_POOL_LABELS }}
           fallback: ubuntu-24.04
+          lease-job: lint
 
   verify:
     name: Verify local attestations
@@ -80,7 +82,7 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ github.token }}
         run: >-
-          uvx --from git+https://github.com/forge-ci/ci.yml@f8fc3b6771d6fb9ca5444d86e7a88ef04a3057b7
+          uvx --from git+https://github.com/forge-ci/ci.yml@5cc9e0a2ccbb526c5b3683e496551fcb5910e84f
           ci-lint local-gate verify --repo . --trust --github-output
 
   call:
