@@ -398,7 +398,10 @@ const EXTERNAL_LINK_SCRIPT: &str = r#"
     event.preventDefault();
     fetch('/open-external', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: {
+        'Content-Type': 'application/json',
+        'Authorization': 'Bearer ' + sessionStorage.getItem('fastled.terminal.run')
+      },
       body: JSON.stringify({ url: href })
     }).catch(() => {});
   }, true);
@@ -767,6 +770,7 @@ mod tests {
         assert!(WINDOWS_ZOOM_SCRIPT.contains("0.92 / scale"));
         assert!(!WINDOWS_ZOOM_SCRIPT.contains("devicePixelRatio"));
         assert!(EXTERNAL_LINK_SCRIPT.contains("/open-external"));
+        assert!(EXTERNAL_LINK_SCRIPT.contains("sessionStorage.getItem('fastled.terminal.run')"));
         assert!(WebviewPageBootstrap::new(&windows).is_ok());
     }
 
