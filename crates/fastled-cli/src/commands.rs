@@ -213,7 +213,7 @@ pub(crate) fn compile_and_serve(dir: &str, cli: &Cli) -> ExitCode {
         .expect("failed to create kernel runtime");
     rt.run(async {
         // Start the Rust HTTP server (background tokio task).
-        let addr = match server::start_server(
+        let server = match server::start_server(
             output_dir.clone(),
             // The PTY starts in the sketch the user named, not the directory
             // this process happened to be launched from.
@@ -225,14 +225,14 @@ pub(crate) fn compile_and_serve(dir: &str, cli: &Cli) -> ExitCode {
         )
         .await
         {
-            Ok(a) => a,
+            Ok(server) => server,
             Err(e) => {
                 eprintln!("fastled: failed to start server: {e}");
                 return ExitCode::FAILURE;
             }
         };
 
-        let url = format!("http://{addr}");
+        let url = server.link();
         println!("Serving at {url}");
 
         install_sigterm_handler();
@@ -474,7 +474,7 @@ pub(crate) fn compile_and_test(dir: &str, cli: &Cli) -> ExitCode {
         }
     };
     rt.run(async {
-        let test_token = match create_test_capability().await {
+        let test_token = match crate::terminal::mint_token().await {
             Ok(token) => token,
             Err(error) => {
                 eprintln!("fastled: could not create test capability: {error}");
@@ -497,7 +497,7 @@ pub(crate) fn compile_and_test(dir: &str, cli: &Cli) -> ExitCode {
         )
         .await
         {
-            Ok(addr) => addr,
+            Ok(server) => server.addr,
             Err(error) => {
                 eprintln!("fastled: failed to start test server: {error}");
                 return test_exit(TestOutcome::Failure);
@@ -716,14 +716,6 @@ pub(crate) fn compile_and_test(dir: &str, cli: &Cli) -> ExitCode {
             }
         }
     })
-}
-
-async fn create_test_capability() -> Result<String, kernal_api::random::RandomError> {
-    // One startup request; the shared kernel budget outlives cancellation of
-    // any native OS entropy call. Length, encoding and wait policy stay here.
-    let entropy = kernal_api::random::SecureRandom::new(1, std::time::Duration::from_secs(5))?;
-    let bytes = entropy.bytes(32).await?;
-    Ok(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
 }
 
 fn test_exit(outcome: TestOutcome) -> ExitCode {
@@ -1012,18 +1004,18 @@ pub(crate) fn serve_directory(
     rt.run(async {
         let debug_symbols: server::DebugSymbolHandle = Arc::new(RwLock::new(resolver));
         // `--serve-dir X` names X, so a PTY opened from it starts in X.
-        let addr =
+        let server =
             match server::start_server(path.clone(), path.clone(), 0, None, debug_symbols, None)
                 .await
             {
-                Ok(a) => a,
+                Ok(server) => server,
                 Err(e) => {
                     eprintln!("fastled: failed to start server: {e}");
                     return ExitCode::FAILURE;
                 }
             };
 
-        let url = format!("http://{addr}");
+        let url = server.link();
         println!("Serving {dir} at {url}");
         println!("Press Ctrl+C to stop...");
 
@@ -1118,7 +1110,7 @@ mod capability_tests {
             .build()
             .unwrap()
             .run(async {
-                let token = super::create_test_capability().await.unwrap();
+                let token = crate::terminal::mint_token().await.unwrap();
                 assert_eq!(token.len(), 64);
                 assert!(token
                     .bytes()

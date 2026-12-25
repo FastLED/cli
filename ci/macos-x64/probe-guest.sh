@@ -19,14 +19,17 @@ curl -sS -o /tmp/page/index.html http://10.0.2.2:8000/webgl.html
 /tmp/fastled --internal-serve-dir-headless /tmp/page > $R/server.log 2>&1 &
 URL=
 for i in $(seq 60); do
-  URL=$(grep -Eo 'http://127\.0\.0\.1:[0-9]+' $R/server.log | head -1)
+  # The whole link: /viewer-log needs the token after the `#`.
+  URL=$(grep -Eo 'http://127\.0\.0\.1:[0-9]+/#[^ ]+' $R/server.log | head -1)
   [ -n "$URL" ] && break
   sleep 1
 done
+TOKEN=${URL#*#}
+URL=${URL%%/#*}
 echo "url=$URL"
 
 # The shipped viewer: the same WKWebView window `fastled <sketch>` opens.
-/tmp/fastled --internal-viewer "$URL/?who=viewer" > $R/viewer.log 2>&1 &
+/tmp/fastled --internal-viewer "$URL/?who=viewer#$TOKEN" > $R/viewer.log 2>&1 &
 sleep 45
 kill $! 2>/dev/null
 
@@ -42,7 +45,7 @@ for prefs in /var/root/Library/Preferences \
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
-<key>HomePage</key><string>$URL/?who=safari</string>
+<key>HomePage</key><string>$URL/?who=safari#$TOKEN</string>
 <key>NewWindowBehavior</key><integer>0</integer>
 <key>NewTabBehavior</key><integer>0</integer>
 </dict></plist>

@@ -431,7 +431,7 @@ impl Sessions {
 }
 
 /// Compare without leaking the matching prefix length through timing.
-fn constant_time_eq(left: &str, right: &str) -> bool {
+pub(crate) fn constant_time_eq(left: &str, right: &str) -> bool {
     let (left, right) = (left.as_bytes(), right.as_bytes());
     if left.len() != right.len() {
         return false;
@@ -442,8 +442,8 @@ fn constant_time_eq(left: &str, right: &str) -> bool {
         == 0
 }
 
-/// A fresh, unguessable reattach token.
-async fn mint_token() -> Result<String, kernal_api::random::RandomError> {
+/// A fresh, unguessable 256-bit token.
+pub(crate) async fn mint_token() -> Result<String, kernal_api::random::RandomError> {
     let entropy = kernal_api::random::SecureRandom::new(1, Duration::from_secs(5))?;
     let bytes = entropy.bytes(32).await?;
     Ok(bytes.iter().map(|byte| format!("{byte:02x}")).collect())

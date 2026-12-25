@@ -9,8 +9,13 @@ directory argument is resolved against the launch directory, which is what a
 relative path means on the command line. The CLI loopback server owns the PTY.
 The shipped Tauri
 viewer and browsers use the same server and transport. Static output hosted
-elsewhere cannot open a shell. Use the exact `http://127.0.0.1:PORT` URL printed
-by FastLED; terminal access rejects hostname aliases.
+elsewhere cannot open a shell. In a browser, open the whole
+`http://127.0.0.1:PORT/#fastled-terminal=...` link that FastLED prints. The part
+after `#` is a random token for this run, and the terminal needs it; without it
+the page still shows the sketch. Treat the link like a password: anyone on this
+computer who has it can use your shell until FastLED exits. The page moves the
+token to the tab's `sessionStorage`, so reloading works and the address bar no
+longer shows it. A new tab needs the link again. Hostname aliases are rejected.
 
 **Close** hides the terminal while its session continues. Reopening preserves
 the session and bounded 5,000-line scrollback. **Copy** copies selected text or
@@ -58,8 +63,8 @@ same environment and launch directory the shell would have received. `--serve`,
 configuration is resolved once at startup.
 
 **The page never chooses the command.** `GET /terminal/ws` still accepts no
-command, cwd or environment. The only thing a client may present is a reattach
-token, and the server minted it.
+command, cwd or environment. A client may only present the run token and a
+reattach token, and the server minted both.
 
 ### Session survival and reattach
 
@@ -96,11 +101,28 @@ the renderer stays DOM-only and phase 3 closes with no code change. WebGL is not
 added: it mangles box-drawing glyphs on WebKit, which would be a Safari
 regression.
 
+## Who can read what
+
+Every route refuses requests that a browser sends for another website, and
+requests whose Host is not `127.0.0.1` or `localhost`. The server sends no CORS
+headers. The terminal, `/viewer-log`, `/dwarfsource` and `/debug/source-roots`
+also need the run token.
+
+The page, the build output (`/build-stream`) and the files in
+the sketch, FastLED and Emscripten source folders do not need the token: browsers and their developer
+tools fetch those themselves. **Another user or program on the same computer can
+therefore read them while FastLED runs.** Do not preview a private sketch on a
+computer you share with people who must not see it.
+
 ## Transport and lifecycle
 
-`GET /terminal/ws` requires Origin and Host to match the exact bound loopback
-HTTP address. Missing/null/foreign origins and hostname aliases are rejected,
-even though static server routes permit CORS. Each connection owns a PTY;
+`GET /terminal/ws?token=...` requires this run's 256-bit token, compared in
+constant time, before it looks at a session or starts a shell. The server never
+puts the token in a response. The viewer process receives it through its
+environment, because other users can read command lines. For the same reason, do
+not pass the link to a command such as `xdg-open` on a shared computer.
+
+It also requires Origin and Host to match the exact bound loopback HTTP address. Missing/null/foreign origins and hostname aliases are rejected. Each connection owns a PTY;
 four simultaneous sessions are allowed. No command, cwd or environment is
 accepted in the handshake.
 

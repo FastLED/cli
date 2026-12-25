@@ -86,7 +86,8 @@ pub(crate) enum TestEvent {
 // Loading page (shown while compilation is in progress)
 // ---------------------------------------------------------------------------
 
-const LOADING_PAGE: &str = r#"<!DOCTYPE html>
+const LOADING_PAGE: &str = concat!(
+    r#"<!DOCTYPE html>
 <html><head>
 <meta charset="UTF-8">
 <title>FastLED - Compiling...</title>
@@ -112,6 +113,9 @@ const LOADING_PAGE: &str = r#"<!DOCTYPE html>
   #log .err { color: #ef5350; }
 </style>
 <script>
+"#,
+    include_str!("run_token.js"),
+    r#"
   // Instant-launch flow (#148):
   //   * subscribe to /build-stream SSE, fall back to polling /build-status.json
   //   * on 'compiling' (including re-entry from a prior build) clear the log and
@@ -234,7 +238,8 @@ const LOADING_PAGE: &str = r#"<!DOCTYPE html>
 <div class="spinner" id="spinner"></div>
 <div id="header"><span id="status">Compiling...</span><span id="elapsed">0.0s</span></div>
 <div id="log"></div>
-</body></html>"#;
+</body></html>"#
+);
 
 const TEST_WORKER_WEBGL_PREFIX: &str = r#"
 const __fastledOriginalOffscreenGetContext = OffscreenCanvas.prototype.getContext;
@@ -376,11 +381,16 @@ self.addEventListener('message', (event) => {
 // Server state
 // ---------------------------------------------------------------------------
 
+/// The viewer sends one message per request, shortened to fit.
+const MAX_VIEWER_LOG_BYTES: usize = 64 * 1024;
+
 #[derive(Clone)]
 struct AppState {
     serve_dir: Arc<PathBuf>,
     terminal_cwd: Arc<crate::path::NormalizedPath>,
     terminal_origin: Arc<String>,
+    /// Required before a shell starts. Never part of any response.
+    run_token: Arc<String>,
     terminal_slots: async_engine::Semaphore,
     terminal_sessions: Arc<crate::terminal::Sessions>,
     /// Broadcast channel for SSE build streaming.  `None` when serving a
@@ -469,6 +479,8 @@ async fn serve_file(state: &AppState, path: &str) -> Reply {
     }
 }
 
+/// Source files that a source map names. The browser's developer tools fetch
+/// them and cannot send a token.
 async fn serve_debug_source_url(state: &AppState, path: &str) -> Option<Reply> {
     let resolver = state.debug_symbols.read().ok()?.clone()?;
     match resolver.resolve(path, true) {
@@ -698,14 +710,74 @@ fn debug_source_roots(state: &AppState) -> Reply {
     )
 }
 
+fn header_str<'a>(request: &'a Request, name: &str) -> Option<&'a str> {
+    request
+        .header(name)
+        .and_then(|value| std::str::from_utf8(value).ok())
+}
+
+/// Whether `request` comes from a page of this server at its exact address.
+fn same_origin(state: &AppState, request: &Request) -> bool {
+    header_str(request, "origin") == Some(state.terminal_origin.as_str())
+        && header_str(request, "host") == state.terminal_origin.strip_prefix("http://")
+}
+
+/// The server answers its own pages only, opened at a local address.
+///
+/// The port may differ from ours, as it does behind an SSH tunnel.
+fn from_another_site(request: &Request) -> bool {
+    let Some(host) = header_str(request, "host") else {
+        return true;
+    };
+    let name = match host.rsplit_once(':') {
+        Some((name, port)) if port.bytes().all(|byte| byte.is_ascii_digit()) => name,
+        _ => host,
+    };
+    if !["127.0.0.1", "localhost"]
+        .iter()
+        .any(|local| name.eq_ignore_ascii_case(local))
+    {
+        return true;
+    }
+    if let Some(origin) = request.header("origin") {
+        if !std::str::from_utf8(origin)
+            .ok()
+            .and_then(|origin| origin.strip_prefix("http://"))
+            .is_some_and(|origin| origin.eq_ignore_ascii_case(host))
+        {
+            return true;
+        }
+    }
+    match header_str(request, "sec-fetch-site") {
+        None | Some("same-origin" | "none") => false,
+        // Following a link to the page.
+        Some(_) => {
+            header_str(request, "sec-fetch-mode") != Some("navigate")
+                || header_str(request, "sec-fetch-dest") != Some("document")
+        }
+    }
+}
+
+fn is_run_token(state: &AppState, candidate: &str) -> bool {
+    crate::terminal::constant_time_eq(&state.run_token, candidate)
+}
+
+fn has_run_token(state: &AppState, request: &Request) -> bool {
+    header_str(request, "authorization")
+        .and_then(|value| value.strip_prefix("Bearer "))
+        .is_some_and(|token| is_run_token(state, token))
+}
+
+/// Log lines are plain text.
+fn printable(line: &str) -> String {
+    line.chars()
+        .filter(|c| *c == '\t' || !c.is_control())
+        .collect()
+}
+
 async fn route(state: &AppState, request: Request) -> Reply {
-    if request.method() == "OPTIONS" {
-        return empty(200)?
-            .with_header(
-                "access-control-allow-methods",
-                "GET,POST,PUT,DELETE,OPTIONS",
-            )?
-            .with_header("access-control-allow-headers", "content-type,authorization");
+    if from_another_site(&request) {
+        return empty(403);
     }
     let path = match request.decoded_path() {
         Ok(path) => path,
@@ -725,19 +797,14 @@ async fn route(state: &AppState, request: Request) -> Reply {
         if request.method() != "GET" {
             return empty(405)?.with_header("allow", "GET");
         }
-        let origin = request
-            .header("origin")
-            .and_then(|value| std::str::from_utf8(value).ok());
-        let host = request
-            .header("host")
-            .and_then(|value| std::str::from_utf8(value).ok());
-        if origin != Some(state.terminal_origin.as_str())
-            || host != state.terminal_origin.strip_prefix("http://")
+        // The token shows that the client was given this run's link.
+        let token = optional_query(&request, "token").ok().flatten();
+        if !same_origin(state, &request) || !token.is_some_and(|token| is_run_token(state, &token))
         {
             return empty(403);
         }
-        // A reattach token is the only thing a client may present here, and the
-        // server minted it (#254). No command, cwd or environment is accepted.
+        // Tokens are the only thing a client may present here, and the server
+        // minted them (#254). No command, cwd or environment is accepted.
         // Claiming consumes the token, so it cannot be replayed, and the
         // reattached session already owns its terminal slot.
         let reattach = optional_query(&request, "reattach")?;
@@ -761,6 +828,11 @@ async fn route(state: &AppState, request: Request) -> Reply {
         || (!post && !matches!(request.method(), "GET" | "HEAD"))
     {
         return empty(405)?.with_header("allow", if post { "POST" } else { "GET,HEAD" });
+    }
+    if matches!(path.as_str(), "/dwarfsource" | "/debug/source-roots")
+        && !has_run_token(state, &request)
+    {
+        return empty(403);
     }
     match path.as_str() {
         "/" => serve_index(state).await,
@@ -797,12 +869,17 @@ async fn route(state: &AppState, request: Request) -> Reply {
                 }
             } else if path != "/viewer-log" {
                 return empty(404);
+            } else if !has_run_token(state, &request) {
+                return empty(403);
             }
             if path == "/viewer-log" {
-                for line in body.lines() {
+                if body.len() > MAX_VIEWER_LOG_BYTES {
+                    return empty(413);
+                }
+                for line in body.lines().map(printable) {
                     eprintln!("[viewer] {line}");
                     if let Some(test) = &state.test {
-                        let _ = test.events.send(TestEvent::ViewerLog(line.to_string()));
+                        let _ = test.events.send(TestEvent::ViewerLog(line));
                     }
                 }
             }
@@ -930,15 +1007,7 @@ fn spawn_os_browser(url: &str) -> std::io::Result<()> {
 fn open_external_url(state: &AppState, request: &Request) -> Reply {
     // Enforce same-origin + JSON content-type so arbitrary cross-origin pages
     // cannot CSRF-trigger OS browser launches (#305).
-    let origin = request
-        .header("origin")
-        .and_then(|value| std::str::from_utf8(value).ok());
-    let host = request
-        .header("host")
-        .and_then(|value| std::str::from_utf8(value).ok());
-    if origin != Some(state.terminal_origin.as_str())
-        || host != state.terminal_origin.strip_prefix("http://")
-    {
+    if !same_origin(state, request) {
         return empty(403);
     }
     let content_type = request
@@ -1017,9 +1086,28 @@ fn server_limits(runtime: Option<&TestRuntimeConfig>) -> std::io::Result<Limits>
     })
 }
 
+/// A started server and the token of this run.
+pub struct RunningServer {
+    pub addr: SocketAddr,
+    run_token: Arc<String>,
+}
+
+impl RunningServer {
+    /// The link that may use the terminal. The token is in the fragment, which
+    /// browsers never send. Do not pass it on a command line.
+    pub fn link(&self) -> String {
+        format!("http://{}/#fastled-terminal={}", self.addr, self.run_token)
+    }
+
+    /// The `Authorization` header for routes that need the token.
+    pub(crate) fn authorization(&self) -> (&'static str, String) {
+        ("Authorization", format!("Bearer {}", self.run_token))
+    }
+}
+
 /// Start the kernel HTTP server in a caller-runtime-owned background task.
 ///
-/// Returns the actual address the server bound to (useful when port 0 is
+/// Returns the run token and the address the server bound to (useful when port 0 is
 /// requested for automatic assignment). `debug_symbols` is shared with the
 /// caller so a build can populate the resolver after the server starts.
 ///
@@ -1034,7 +1122,7 @@ pub async fn start_server(
     build_tx: Option<async_engine::BroadcastSender<String>>,
     debug_symbols: DebugSymbolHandle,
     test: Option<TestServerOptions>,
-) -> crate::error_compat::Result<SocketAddr> {
+) -> crate::error_compat::Result<RunningServer> {
     let terminal_cwd = if terminal_cwd.is_absolute() {
         terminal_cwd
     } else {
@@ -1047,16 +1135,14 @@ pub async fn start_server(
         .with_response_header("cross-origin-embedder-policy", "require-corp")?
         .with_response_header("cross-origin-opener-policy", "same-origin")?
         .with_response_header("cache-control", "no-cache, no-store, must-revalidate")?
-        .with_response_header("access-control-allow-origin", "*")?
-        .with_response_header(
-            "vary",
-            "origin, access-control-request-method, access-control-request-headers",
-        )?;
+        .with_response_header("cross-origin-resource-policy", "same-origin")?;
     let addr = server.local_addr()?;
+    let run_token = Arc::new(crate::terminal::mint_token().await?);
     let state = AppState {
         serve_dir: Arc::new(serve_dir),
         terminal_cwd,
         terminal_origin: Arc::new(format!("http://{addr}")),
+        run_token: Arc::clone(&run_token),
         terminal_slots: async_engine::Semaphore::new(4),
         terminal_sessions: crate::terminal::Sessions::new(),
         build_tx,
@@ -1109,7 +1195,7 @@ pub async fn start_server(
     })
     .detach();
 
-    Ok(addr)
+    Ok(RunningServer { addr, run_token })
 }
 
 // ---------------------------------------------------------------------------
@@ -1198,7 +1284,8 @@ mod tests {
             None,
         )
         .await
-        .unwrap();
+        .unwrap()
+        .addr;
         // Give the server a moment to bind.
         async_engine::sleep(std::time::Duration::from_millis(50)).await;
         (addr, dir)
@@ -1239,7 +1326,7 @@ mod tests {
             ("HEAD", "/asset.js", 200),
             ("POST", "/asset.js", 405),
         ] {
-            let response = raw_http(addr, format!("{method} {path} HTTP/1.1\r\nHost: localhost\r\nOrigin: http://example.test\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")).await;
+            let response = raw_http(addr, format!("{method} {path} HTTP/1.1\r\nHost: localhost\r\nOrigin: http://localhost\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")).await;
             assert!(
                 response.starts_with(&format!("HTTP/1.1 {status}")),
                 "{response}"
@@ -1248,29 +1335,19 @@ mod tests {
                 "cross-origin-embedder-policy: require-corp\r\n",
                 "cross-origin-opener-policy: same-origin\r\n",
                 "cache-control: no-cache, no-store, must-revalidate\r\n",
-                "access-control-allow-origin: *\r\n",
+                "cross-origin-resource-policy: same-origin\r\n",
             ] {
                 assert!(response.contains(header), "missing {header:?}: {response}");
             }
+            assert!(!response.contains("access-control-allow"), "{response}");
             if method == "HEAD" {
                 assert!(response.contains("content-length: 5\r\n"), "{response}");
                 assert!(response.ends_with("\r\n\r\n"), "{response}");
             }
         }
-        let response = raw_http(addr, "OPTIONS /viewer-screenshot HTTP/1.1\r\nHost: localhost\r\nOrigin: http://example.test\r\nAccess-Control-Request-Method: POST\r\nAccess-Control-Request-Headers: authorization,content-type\r\nConnection: close\r\n\r\n".into()).await;
-        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
-        assert!(
-            response.contains("access-control-allow-origin: *\r\n"),
-            "{response}"
-        );
-        assert!(
-            response.contains("access-control-allow-methods: GET,POST,PUT,DELETE,OPTIONS\r\n"),
-            "{response}"
-        );
-        assert!(
-            response.contains("access-control-allow-headers: content-type,authorization\r\n"),
-            "{response}"
-        );
+        let response = raw_http(addr, "OPTIONS /viewer-screenshot HTTP/1.1\r\nHost: localhost\r\nOrigin: http://localhost\r\nAccess-Control-Request-Method: POST\r\nAccess-Control-Request-Headers: authorization,content-type\r\nConnection: close\r\n\r\n".into()).await;
+        assert!(response.starts_with("HTTP/1.1 405"), "{response}");
+        assert!(!response.contains("access-control-allow"), "{response}");
         assert!(response.ends_with("\r\n\r\n"), "{response}");
             });
     }
@@ -1290,7 +1367,7 @@ mod tests {
         .await;
         assert!(parser_error.starts_with("HTTP/1.1 400"), "{parser_error}");
         assert!(!parser_error.contains("cross-origin-opener-policy:"));
-        assert!(!parser_error.contains("access-control-allow-origin:"));
+        assert!(!parser_error.contains("access-control-allow"));
 
         for target in ["/%zz", "/test-sleep?ms=%zz"] {
             let response = raw_http(
@@ -1301,29 +1378,269 @@ mod tests {
             assert!(response.starts_with("HTTP/1.1 400"), "{response}");
             assert!(response.contains("cross-origin-opener-policy: same-origin\r\n"));
             assert!(response.contains("cross-origin-embedder-policy: require-corp\r\n"));
-            assert!(response.contains("access-control-allow-origin: *\r\n"));
+            assert!(!response.contains("access-control-allow"));
             assert!(response.contains("cache-control: no-cache, no-store, must-revalidate\r\n"));
         }
             });
     }
 
+    async fn get_with_token(server: &RunningServer, path: &str) -> HttpResponse {
+        let (name, token) = server.authorization();
+        http_request(
+            HttpMethod::Get,
+            &format!("http://{}{path}", server.addr),
+            &[(name, &token)],
+            &[],
+        )
+        .await
+        .unwrap()
+    }
+
+    async fn setup_running_server() -> (RunningServer, kernal_api::platform::fs::TemporaryDirectory)
+    {
+        let dir = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
+        let path = dir.path().to_path_buf();
+        let server = start_server(path.clone(), path, 0, None, empty_handle(), None)
+            .await
+            .unwrap();
+        (server, dir)
+    }
+
     #[test]
-    fn test_viewer_log_endpoint_accepts_posts() {
+    fn viewer_log_needs_the_run_token_and_a_small_body() {
         kernal_api::async_engine::RuntimeBuilder::current_thread()
             .enable_all()
             .build()
             .unwrap()
             .run(async {
-                let (addr, _dir) = setup_server().await;
-                let resp = http_request(
-                    HttpMethod::Post,
-                    &format!("http://{addr}/viewer-log"),
-                    &[],
-                    b"error: something broke",
+                let (server, _dir) = setup_running_server().await;
+                let addr = server.addr;
+                let origin = format!("http://{addr}");
+                let token = server.authorization().1;
+                let large = vec![b'x'; MAX_VIEWER_LOG_BYTES + 1];
+                let post = |headers: Vec<(&'static str, String)>, body: Vec<u8>| async move {
+                    let headers: Vec<_> = headers.iter().map(|(k, v)| (*k, v.as_str())).collect();
+                    http_request(
+                        HttpMethod::Post,
+                        &format!("http://{addr}/viewer-log"),
+                        &headers,
+                        &body,
+                    )
+                    .await
+                    .unwrap()
+                    .status()
+                };
+                let good = || vec![("Origin", origin.clone()), ("Authorization", token.clone())];
+                let line = b"error: something broke".to_vec();
+                assert_eq!(post(good(), line.clone()).await, 204);
+                assert_eq!(post(good(), large).await, 413);
+                assert_eq!(post(vec![good()[0].clone()], line.clone()).await, 403);
+                assert_eq!(
+                    post(
+                        vec![
+                            ("Origin", "http://example.com".into()),
+                            ("Authorization", token.clone())
+                        ],
+                        line
+                    )
+                    .await,
+                    403
+                );
+            });
+    }
+
+    #[test]
+    fn viewer_log_lines_lose_their_control_characters() {
+        assert_eq!(
+            printable("a\tb \u{1b}]52;c;aGk=\u{7}\u{1b}[2J\r\u{9b}1mé\u{7f}"),
+            "a\tb ]52;c;aGk=[2J1mé"
+        );
+    }
+
+    #[test]
+    fn terminal_needs_the_run_token() {
+        kernal_api::async_engine::RuntimeBuilder::current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .run(async {
+                let (server, _dir) = setup_running_server().await;
+                let addr = server.addr;
+                let token = server.run_token.as_str().to_string();
+                assert!(token.len() >= 32, "at least 128 bits of hex");
+                let wrong = "0".repeat(token.len());
+                let same = format!("http://{addr}");
+                let host = addr.to_string();
+                // No upgrade headers: a request that passes the check fails
+                // later, and no test shell starts.
+                for (query, origin, host, refused) in [
+                    (String::new(), &same, &host, true),
+                    (format!("?token={wrong}"), &same, &host, true),
+                    (format!("?token={token}&token={token}"), &same, &host, true),
+                    ("?reattach=abc".into(), &same, &host, true),
+                    (
+                        format!("?token={token}"),
+                        &"http://example.com".to_string(),
+                        &host,
+                        true,
+                    ),
+                    (
+                        format!("?token={token}"),
+                        &same,
+                        &"example.com".to_string(),
+                        true,
+                    ),
+                    (format!("?token={token}"), &same, &host, false),
+                ] {
+                    let response = raw_http(
+                        addr,
+                        format!(
+                            "GET /terminal/ws{query} HTTP/1.1\r\nHost: {host}\r\nOrigin: {origin}\r\nConnection: close\r\n\r\n"
+                        ),
+                    )
+                    .await;
+                    assert_eq!(
+                        response.starts_with("HTTP/1.1 403"),
+                        refused,
+                        "{query} {origin} {host}: {response}"
+                    );
+                }
+            });
+    }
+
+    #[test]
+    fn every_route_serves_only_its_own_pages() {
+        kernal_api::async_engine::RuntimeBuilder::current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .run(async {
+                use crate::debug_symbols::{load_debug_symbol_config, DebugSymbolResolver};
+
+                const TEXT: &str = "SKETCH_TEXT";
+                let dir = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
+                let served = dir.path().join("fastled_js");
+                let sketch = dir.path().join("sketch");
+                fs::create_dir_all(&served).unwrap();
+                fs::create_dir_all(&sketch).unwrap();
+                fs::write(served.join("index.html"), TEXT).unwrap();
+                fs::write(served.join("fastled.js"), TEXT).unwrap();
+                fs::write(sketch.join("demo.ino"), TEXT).unwrap();
+                let resolver =
+                    DebugSymbolResolver::new(load_debug_symbol_config(sketch, None, None));
+                let (tx, _rx) = async_engine::broadcast_channel::<String>(4).unwrap();
+                let server = start_server(
+                    served.clone(),
+                    served,
+                    0,
+                    Some(tx),
+                    Arc::new(RwLock::new(Some(resolver))),
+                    None,
                 )
                 .await
                 .unwrap();
-                assert_eq!(resp.status(), 204);
+                let addr = server.addr;
+                let (_, token) = server.authorization();
+                let own = format!("http://{addr}");
+                let body = r#"{"path":"sketchsource/demo.ino"}"#;
+                let ask = |route: (&str, &str), host: String, extra: String| {
+                    let (method, path) = route;
+                    let body = if method == "POST" { body } else { "" };
+                    raw_http(
+                        addr,
+                        format!(
+                            "{method} {path} HTTP/1.1\r\nHost: {host}\r\n{extra}Connection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                            body.len()
+                        ),
+                    )
+                };
+                let routes = [
+                    ("GET", "/"),
+                    ("GET", "/fastled.js"),
+                    ("GET", "/sketchsource/demo.ino"),
+                    ("GET", "/debug/source-roots"),
+                    ("POST", "/dwarfsource"),
+                ];
+                let with_token = format!("Authorization: {token}\r\n");
+                for route in routes {
+                    // Our own page may read it, also through a tunnel.
+                    for (host, extra) in [
+                        (addr.to_string(), String::new()),
+                        (addr.to_string(), format!("Origin: {own}\r\n")),
+                        (addr.to_string(), "Sec-Fetch-Site: same-origin\r\n".into()),
+                        (addr.to_string(), "Sec-Fetch-Site: none\r\n".into()),
+                        (
+                            "localhost:8080".into(),
+                            "Origin: http://localhost:8080\r\n".into(),
+                        ),
+                    ] {
+                        let response = ask(route, host, format!("{extra}{with_token}")).await;
+                        assert!(response.starts_with("HTTP/1.1 200"), "{route:?}: {response}");
+                        assert!(!response.contains("access-control-allow"), "{response}");
+                    }
+                }
+                let refused = [
+                    (addr.to_string(), "Origin: http://example.com\r\n"),
+                    (addr.to_string(), "Origin: null\r\n"),
+                    (addr.to_string(), "Origin: http://127.0.0.1:1\r\n"),
+                    (addr.to_string(), "Sec-Fetch-Site: cross-site\r\n"),
+                    (addr.to_string(), "Sec-Fetch-Site: same-site\r\n"),
+                    (
+                        addr.to_string(),
+                        "Sec-Fetch-Site: cross-site\r\nSec-Fetch-Mode: navigate\r\nSec-Fetch-Dest: iframe\r\n",
+                    ),
+                    (format!("example.com:{}", addr.port()), ""),
+                    ("127.0.0.1.example.com".into(), ""),
+                ];
+                // The stream never ends, so it is only asked for refusals.
+                for route in routes.into_iter().chain([("GET", "/build-stream")]) {
+                    for (host, extra) in refused.clone() {
+                        let response = ask(route, host, format!("{extra}{with_token}")).await;
+                        assert!(response.starts_with("HTTP/1.1 403"), "{route:?} {extra}: {response}");
+                        assert!(!response.contains(TEXT), "{route:?} {extra}");
+                        assert!(!response.contains("access-control-allow"), "{response}");
+                    }
+                }
+                for route in [("GET", "/debug/source-roots"), ("POST", "/dwarfsource")] {
+                    let response = ask(route, addr.to_string(), String::new()).await;
+                    assert!(response.starts_with("HTTP/1.1 403"), "{route:?}: {response}");
+                }
+                let link = ask(
+                    ("GET", "/"),
+                    addr.to_string(),
+                    "Sec-Fetch-Site: cross-site\r\nSec-Fetch-Mode: navigate\r\nSec-Fetch-Dest: document\r\n".into(),
+                )
+                .await;
+                assert!(link.starts_with("HTTP/1.1 200"), "{link}");
+            });
+    }
+
+    #[test]
+    fn no_plain_response_contains_the_run_token() {
+        kernal_api::async_engine::RuntimeBuilder::current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .run(async {
+                let (server, dir) = setup_running_server().await;
+                let addr = server.addr;
+                assert!(server.link().ends_with(server.run_token.as_str()));
+                for ready in [false, true] {
+                    if ready {
+                        fs::write(dir.path().join("index.html"), "<h1>sketch</h1>").unwrap();
+                    }
+                    for path in ["/", "/terminal/ws", "/debug/source-roots", "/test-config", "/nope"] {
+                        let response = raw_http(
+                            addr,
+                            format!(
+                                "GET {path} HTTP/1.1\r\nHost: {addr}\r\nOrigin: http://{addr}\r\nConnection: close\r\n\r\n"
+                            ),
+                        )
+                        .await;
+                        assert!(response.starts_with("HTTP/1.1"), "{path}");
+                        assert!(!response.contains(server.run_token.as_str()), "{path}");
+                    }
+                }
             });
     }
 
@@ -1363,7 +1680,8 @@ mod tests {
             Some(options),
         )
         .await
-        .unwrap();
+        .unwrap()
+        .addr;
 
         let unauthorized = http_request(
             HttpMethod::Get,
@@ -1714,7 +2032,8 @@ mod tests {
                     None,
                 )
                 .await
-                .unwrap();
+                .unwrap()
+                .addr;
                 async_engine::sleep(std::time::Duration::from_millis(50)).await;
 
                 let url = format!("http://{addr}/build-stream");
@@ -1832,11 +2151,12 @@ mod tests {
         Value::ObjectMembers(vec![("path".into(), Value::String(path.into()))])
     }
 
-    async fn post_json(addr: SocketAddr, path: &str, body: Value) -> HttpResponse {
+    async fn post_json(server: &RunningServer, path: &str, body: Value) -> HttpResponse {
+        let (name, token) = server.authorization();
         http_request(
             HttpMethod::Post,
-            &format!("http://{addr}{path}"),
-            &[("Content-Type", "application/json")],
+            &format!("http://{}{path}", server.addr),
+            &[("Content-Type", "application/json"), (name, &token)],
             &json::encode(&body, Layout::Compact).unwrap(),
         )
         .await
@@ -1850,9 +2170,13 @@ mod tests {
             .build()
             .unwrap()
             .run(async {
-                let (addr, _dir) = setup_server().await;
-                let resp =
-                    post_json(addr, "/dwarfsource", path_document("sketchsource/foo.ino")).await;
+                let (server, _dir) = setup_running_server().await;
+                let resp = post_json(
+                    &server,
+                    "/dwarfsource",
+                    path_document("sketchsource/foo.ino"),
+                )
+                .await;
                 assert_eq!(resp.status(), 400);
             });
     }
@@ -1864,7 +2188,9 @@ mod tests {
             .build()
             .unwrap()
             .run(async {
-                let (addr, _dir) = setup_server().await;
+                let (server, _dir) = setup_running_server().await;
+                let addr = server.addr;
+                let (name, token) = server.authorization();
                 for (content_type, body, status) in [
                     ("text/plain", r#"{"path":"日本"}"#, 415),
                     ("application/json", "{", 400),
@@ -1890,7 +2216,7 @@ mod tests {
                     let response = http_request(
                         HttpMethod::Post,
                         &format!("http://{addr}/dwarfsource"),
-                        &[("Content-Type", content_type)],
+                        &[("Content-Type", content_type), (name, &token)],
                         body.as_bytes(),
                     )
                     .await
@@ -1943,7 +2269,9 @@ mod tests {
             .build()
             .unwrap()
             .run(async {
-                let (addr, _dir) = setup_server().await;
+                let (server, _dir) = setup_running_server().await;
+                let addr = server.addr;
+                let (name, token) = server.authorization();
                 let mut oversized = r#"{"path":"a"}"#.to_owned();
                 oversized.extend(std::iter::repeat_n(
                     ' ',
@@ -1967,7 +2295,7 @@ mod tests {
                     .execute(HttpRequest {
                         method: HttpMethod::Post,
                         url: &format!("http://{addr}/dwarfsource"),
-                        headers: &[("Content-Type", "application/json")],
+                        headers: &[("Content-Type", "application/json"), (name, &token)],
                         body: body.as_bytes(),
                     })
                     .await
@@ -1979,7 +2307,7 @@ mod tests {
                 let response = http_request(
                     HttpMethod::Post,
                     &format!("http://{addr}/dwarfsource"),
-                    &[("Content-Type", "application/json")],
+                    &[("Content-Type", "application/json"), (name, &token)],
                     br#"{"path":false,"private-marker":}"#,
                 )
                 .await
@@ -1996,10 +2324,8 @@ mod tests {
             .build()
             .unwrap()
             .run(async {
-                let (addr, _dir) = setup_server().await;
-                let resp = http_get(format!("http://{addr}/debug/source-roots"))
-                    .await
-                    .unwrap();
+                let (server, _dir) = setup_running_server().await;
+                let resp = get_with_token(&server, "/debug/source-roots").await;
                 assert_eq!(resp.status(), 200);
                 let body = json::parse(response_text(resp).await.as_bytes()).unwrap();
                 assert_eq!(field(&body, "roots"), &Value::Array(vec![]));
@@ -2025,7 +2351,7 @@ mod tests {
                     DebugSymbolResolver::new(load_debug_symbol_config(sketch_dir, None, None));
                 let handle: DebugSymbolHandle = Arc::new(RwLock::new(Some(resolver)));
 
-                let addr = start_server(
+                let server = start_server(
                     dir.path().to_path_buf(),
                     dir.path().to_path_buf(),
                     0,
@@ -2038,7 +2364,7 @@ mod tests {
                 async_engine::sleep(std::time::Duration::from_millis(50)).await;
 
                 let resp = post_json(
-                    addr,
+                    &server,
                     "/dwarfsource",
                     path_document("sketchsource/src/demo.ino"),
                 )
@@ -2047,9 +2373,7 @@ mod tests {
                 let body = response_text(resp).await;
                 assert!(body.contains("void setup()"));
 
-                let resp = http_get(format!("http://{addr}/debug/source-roots"))
-                    .await
-                    .unwrap();
+                let resp = get_with_token(&server, "/debug/source-roots").await;
                 let body = json::parse(response_text(resp).await.as_bytes()).unwrap();
                 let Value::Array(roots) = field(&body, "roots") else {
                     panic!("expected roots array")
@@ -2083,7 +2407,8 @@ mod tests {
 
                 let addr = start_server(serve_dir.clone(), serve_dir, 0, None, handle, None)
                     .await
-                    .unwrap();
+                    .unwrap()
+                    .addr;
                 async_engine::sleep(std::time::Duration::from_millis(50)).await;
 
                 let resp = http_get(format!("http://{addr}/sketchsource/src/demo.ino"))
@@ -2133,7 +2458,8 @@ mod tests {
 
                 let addr = start_server(serve_dir.clone(), serve_dir, 0, None, handle, None)
                     .await
-                    .unwrap();
+                    .unwrap()
+                    .addr;
                 async_engine::sleep(std::time::Duration::from_millis(50)).await;
 
                 let resp = http_get(format!("http://{addr}/sketchsource/src/demo.ino"))
@@ -2160,7 +2486,7 @@ mod tests {
                     DebugSymbolResolver::new(load_debug_symbol_config(sketch_dir, None, None));
                 let handle: DebugSymbolHandle = Arc::new(RwLock::new(Some(resolver)));
 
-                let addr = start_server(
+                let server = start_server(
                     dir.path().to_path_buf(),
                     dir.path().to_path_buf(),
                     0,
@@ -2173,7 +2499,7 @@ mod tests {
                 async_engine::sleep(std::time::Duration::from_millis(50)).await;
 
                 let resp = post_json(
-                    addr,
+                    &server,
                     "/dwarfsource",
                     path_document("sketchsource/../escape.txt"),
                 )
@@ -2212,7 +2538,8 @@ mod tests {
                     None,
                 )
                 .await
-                .unwrap();
+                .unwrap()
+        .addr;
                 async_engine::sleep(std::time::Duration::from_millis(50)).await;
 
                 // Missing Origin header -> 403
