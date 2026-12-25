@@ -600,4 +600,38 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(50));
         }
     }
+
+    /// A helper that outlives the viewer keeps its stderr open.
+    #[cfg(unix)]
+    #[test]
+    fn viewer_exit_is_seen_while_a_helper_holds_its_stderr() {
+        let mut command = Command::new("sh");
+        command.args(["-c", "echo it broke >&2; sleep 8 & exit 3"]);
+        let stdio = SpawnStdio {
+            stdin: StdioSource::Null,
+            stdout: StdioSource::Null,
+            stderr: StdioSource::Pipe,
+            ..SpawnStdio::default()
+        };
+        let mut child =
+            spawn_sync(&mut command, stdio, SyncEnvironment::Inherit).expect("spawn viewer child");
+        let stderr_lines = Arc::new(Mutex::new(VecDeque::new()));
+        let stderr = child.stderr.take().expect("piped stderr");
+        let stderr_thread = spawn_stderr_collector(stderr, Arc::clone(&stderr_lines));
+        let mut viewer = ViewerProcess {
+            child,
+            stderr_lines,
+            stderr_thread,
+            exited: false,
+            stderr_reported: false,
+        };
+
+        let started = std::time::Instant::now();
+        while viewer.is_alive() {
+            assert!(started.elapsed() < std::time::Duration::from_secs(5));
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+        assert_eq!(viewer.captured_stderr(), ["it broke"]);
+    }
 }
