@@ -439,6 +439,29 @@ def test_terminal_link_stays_out_of_the_address_bar(terminal_server: Any) -> Non
         browser.close()
 
 
+def test_terminal_reconnects_after_a_reload_without_tab_storage(
+    terminal_server: Any,
+) -> None:
+    playwright = _require("playwright.sync_api")
+    link, _, _ = terminal_server
+    with playwright.sync_playwright() as manager:
+        browser = _launch(manager, "chromium")
+        page = browser.new_page()
+        page.add_init_script(
+            "Storage.prototype.setItem = () => { throw new Error('blocked'); };"
+        )
+        page.goto(link)
+        for _ in range(2):
+            page.locator("#terminal-open").click()
+            playwright.expect(page.locator("#terminal-status")).to_contain_text(
+                "Connected"
+            )
+            # Without storage the token stays in the fragment, and only there.
+            assert page.url == link
+            page.reload()
+        browser.close()
+
+
 def test_developer_tools_still_read_source_files(terminal_server: Any) -> None:
     """The browser itself fetches the files that a source map names."""
     playwright = _require("playwright.sync_api")
