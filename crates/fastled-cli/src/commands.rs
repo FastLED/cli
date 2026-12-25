@@ -64,15 +64,16 @@ async fn wait_for_shutdown<E>(
 /// Run a build, which blocks, without letting it hold up a shutdown (#304).
 ///
 /// After SIGTERM, `stop_build` is called until the build returns. If that takes
-/// too long, for example because a compiler ignores the request, `give_up` runs.
+/// longer than `grace`, for example because a compiler ignores the request,
+/// `give_up` runs.
 #[cfg(unix)]
 fn build_until_sigterm<T>(
+    grace: std::time::Duration,
     build: impl FnOnce() -> T,
     stop_build: impl Fn() + Send,
     give_up: impl FnOnce() + Send,
 ) -> T {
     const POLL: std::time::Duration = std::time::Duration::from_millis(50);
-    const GRACE: std::time::Duration = std::time::Duration::from_millis(1500);
     std::thread::scope(|scope| {
         // Dropped when the build returns or panics, which ends the watcher.
         let (_running, finished) = std::sync::mpsc::channel::<()>();
@@ -83,7 +84,7 @@ fn build_until_sigterm<T>(
                     continue;
                 }
                 stop_build();
-                if stopping_since.get_or_insert_with(Instant::now).elapsed() >= GRACE {
+                if stopping_since.get_or_insert_with(Instant::now).elapsed() >= grace {
                     give_up();
                     return;
                 }
@@ -107,11 +108,12 @@ fn compile_for_viewer(
     {
         let viewer_pid = viewer.pid();
         build_until_sigterm(
+            std::time::Duration::from_millis(1500),
             build,
-            || crate::wasm_build::stop_running_children(viewer::StopSignal::Ask),
+            || crate::wasm_build::stop_build_tools(viewer::StopSignal::Ask),
             move || {
                 println!("\nReceived SIGTERM; shutting down.");
-                crate::wasm_build::stop_running_children(viewer::StopSignal::Force);
+                crate::wasm_build::stop_build_tools(viewer::StopSignal::Force);
                 viewer::stop_child(viewer_pid, true, viewer::StopSignal::Ask);
                 std::process::exit(143);
             },
@@ -383,6 +385,8 @@ pub(crate) fn compile_and_serve(dir: &str, cli: &Cli) -> ExitCode {
                     r#"{"type":"status","status":"compiling","message":"Recompiling..."}"#,
                 );
 
+                // A shutdown during the build may exit without running destructors.
+                rebuild_keys.release();
                 let success =
                     compile_for_viewer(cli, &sketch_dir, false, &tx, &debug_symbols, &viewer);
                 if report_build_outcome(&output_dir, &tx, success, !cli.no_app) {
@@ -1133,7 +1137,10 @@ mod shutdown_tests {
 
     /// Runs `build` after a SIGTERM; returns how often it was asked to stop,
     /// and whether the watcher gave up on it.
-    fn stops_after_sigterm(build: impl FnOnce(&AtomicBool)) -> (usize, bool) {
+    fn stops_after_sigterm(
+        grace: std::time::Duration,
+        build: impl FnOnce(&AtomicBool),
+    ) -> (usize, bool) {
         let _turn = SIGTERM_FLAG
             .lock()
             .unwrap_or_else(|error| error.into_inner());
@@ -1142,6 +1149,7 @@ mod shutdown_tests {
         let gave_up = AtomicBool::new(false);
         handle_sigterm(15);
         build_until_sigterm(
+            grace,
             || build(&released),
             || {
                 asked.fetch_add(1, Ordering::AcqRel);
@@ -1166,7 +1174,9 @@ mod shutdown_tests {
     #[test]
     fn sigterm_stops_an_active_build() {
         let started = Instant::now();
-        let (asked, gave_up) = stops_after_sigterm(|released| {
+        // Far more than the test needs, so that a stalled host cannot use it up.
+        let grace = std::time::Duration::from_secs(300);
+        let (asked, gave_up) = stops_after_sigterm(grace, |released| {
             wait_until(
                 || released.load(Ordering::Acquire),
                 std::time::Duration::from_secs(30),
@@ -1174,13 +1184,14 @@ mod shutdown_tests {
         });
         assert!(asked >= 1);
         assert!(!gave_up);
-        assert!(started.elapsed() < std::time::Duration::from_secs(10));
+        assert!(started.elapsed() < std::time::Duration::from_secs(30));
     }
 
     #[test]
     fn sigterm_gives_up_on_a_build_that_will_not_stop() {
-        let (asked, gave_up) =
-            stops_after_sigterm(|_| std::thread::sleep(std::time::Duration::from_secs(4)));
+        let (asked, gave_up) = stops_after_sigterm(std::time::Duration::from_millis(200), |_| {
+            std::thread::sleep(std::time::Duration::from_secs(4))
+        });
         assert!(asked > 1);
         assert!(gave_up);
     }
@@ -1191,6 +1202,7 @@ mod shutdown_tests {
             .lock()
             .unwrap_or_else(|error| error.into_inner());
         let result = build_until_sigterm(
+            std::time::Duration::ZERO,
             || {
                 std::thread::sleep(std::time::Duration::from_millis(200));
                 7
