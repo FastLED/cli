@@ -2,8 +2,9 @@
 //!
 //! When a sketch is compiled in debug mode, emscripten embeds DWARF entries
 //! that point at the original source files (sketch, FastLED library, emsdk
-//! headers). The browser's devtools then issue `POST /dwarfsource` requests
-//! to fetch the actual text by path. This module converts those request paths
+//! headers). The browser's devtools then fetch the files that the source
+//! map names, and `POST /dwarfsource` with the run token returns the text by
+//! path. This module converts those request paths
 //! into real on-disk locations, with traversal guards so that only files under
 //! the configured roots are exposed.
 //!

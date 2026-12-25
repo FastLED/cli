@@ -33,9 +33,11 @@ pub(crate) fn run_dwarf_source_smoke(output_dir: &Path) -> crate::error_compat::
         .build()
         .context("failed to create debug smoke runtime")?;
     rt.run(async move {
-        let addr =
+        let server =
             server::start_server(output_dir.clone(), output_dir, 0, None, debug_symbols, None)
                 .await?;
+        let addr = server.addr;
+        let (name, token) = server.authorization();
         kernal_api::async_engine::sleep(std::time::Duration::from_millis(50)).await;
         let client = kernal_api::http::Client::new(kernal_api::http::Limits::default())?;
         for path in &paths {
@@ -48,7 +50,7 @@ pub(crate) fn run_dwarf_source_smoke(output_dir: &Path) -> crate::error_compat::
                 .execute(kernal_api::http::Request {
                     method: kernal_api::http::Method::Post,
                     url: &url,
-                    headers: &[("Content-Type", "application/json")],
+                    headers: &[("Content-Type", "application/json"), (name, &token)],
                     body: &body,
                 })
                 .await

@@ -7,7 +7,11 @@
 <script>
 const who = new URLSearchParams(location.search).get('who') || 'unknown';
 const out = document.getElementById('out');
-const report = (text) => fetch('/viewer-log', {method: 'POST', body: who + ' ' + text}).catch(() => {});
+// The viewer has already moved the token from the address to sessionStorage.
+const token = new URLSearchParams(location.hash.slice(1)).get('fastled-terminal')
+  || sessionStorage.getItem('fastled.terminal.run');
+const headers = {'Authorization': 'Bearer ' + token};
+const report = (text) => fetch('/viewer-log', {method: 'POST', headers, body: who + ' ' + text}).catch(() => {});
 const lines = ['UA ' + navigator.userAgent];
 let gl = null;
 try { gl = document.getElementById('c').getContext('webgl2'); } catch (e) { lines.push('WEBGL2_ERROR ' + e); }

@@ -6,9 +6,13 @@ Install matching Playwright browsers separately. CI runs this file through
 .github/workflows/_terminal-test.yml; see docs/interactive-terminal.md.
 """
 
+import base64
+import http.server
 import importlib
+import json
 import os
 import re
+import socket
 import subprocess
 import threading
 import time
@@ -21,6 +25,7 @@ ROOT = Path(__file__).resolve().parents[2]
 FRONTEND = ROOT / "src/fastled/frontend"
 # Forward slashes: a Windows path in a JS string literal would read as escapes.
 FRONTEND_IMPORT = FRONTEND.as_posix()
+SOURCE_TEXT = "void setup() { /* DEBUG_SOURCE */ }"
 
 
 def _binaries() -> tuple[str, str]:
@@ -105,6 +110,30 @@ def _serve(root: Path, extra_env: dict[str, str] | None = None) -> Any:
         ],
         check=True,
     )
+    # A debug build leaves this file, which maps source-map names to folders.
+    sketch = root / "sketch source"
+    sketch.mkdir()
+    (sketch / "demo.ino").write_text(SOURCE_TEXT, encoding="utf-8")
+    (served / "dwarf-roots.json").write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "config": {
+                    "prefixes": {
+                        "fastled_prefix": "fastledsource",
+                        "sketch_prefix": "sketchsource",
+                        "dwarf_prefix": "dwarfsource",
+                        "file_prefix_map_from": None,
+                        "file_prefix_map_to": None,
+                    },
+                    "sketch_dir": str(sketch),
+                    "fastled_dir": None,
+                    "emsdk_path": None,
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
     env = dict(os.environ, FASTLED_MANAGED_RUNTIME="1")
     env.update(extra_env or {})
     # Desktop-like stripped parent PATH; the PTY must restore uv tool access.
@@ -132,7 +161,7 @@ def _serve(root: Path, extra_env: dict[str, str] | None = None) -> Any:
         deadline = time.monotonic() + 20
         url = None
         while time.monotonic() < deadline:
-            match = re.search(r"http://127\.0\.0\.1:\d+", "".join(lines))
+            match = re.search(r"http://127\.0\.0\.1:\d+/#\S+", "".join(lines))
             if match:
                 url = match.group()
                 break
@@ -342,6 +371,159 @@ def test_terminal_240_interactive_browser(
         browser.close()
 
 
+def _handshake(address: str, query: str, origin: str, host: str) -> str:
+    """The status line for a WebSocket upgrade with headers of our choice."""
+    name, port = address.split(":")
+    with socket.create_connection((name, int(port)), timeout=20) as client:
+        client.sendall(
+            (
+                f"GET /terminal/ws{query} HTTP/1.1\r\nHost: {host}\r\n"
+                f"Origin: {origin}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n"
+                "Sec-WebSocket-Version: 13\r\n"
+                "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+            ).encode()
+        )
+        return client.recv(4096).decode("latin-1").splitlines()[0]
+
+
+def test_terminal_handshake_needs_the_run_token(terminal_server: Any) -> None:
+    link, _, _ = terminal_server
+    origin, fragment = link.split("/#")
+    address = origin.removeprefix("http://")
+    token = fragment.removeprefix("fastled-terminal=")
+    assert re.fullmatch(r"[0-9a-f]{64}", token)
+    right = f"?token={token}"
+    for query in ("", "?token=", f"?token={'0' * 64}", "?reattach=abc"):
+        assert " 403 " in _handshake(address, query, origin, address) + " ", query
+    assert " 403 " in _handshake(address, right, "http://example.com", address) + " "
+    assert " 403 " in _handshake(address, right, origin, "example.com") + " "
+    assert " 101 " in _handshake(address, right, origin, address) + " "
+
+
+def test_terminal_link_stays_out_of_the_address_bar(terminal_server: Any) -> None:
+    playwright = _require("playwright.sync_api")
+    link, _, _ = terminal_server
+    origin, fragment = link.split("/#")
+    token = fragment.removeprefix("fastled-terminal=")
+    status = "#terminal-status"
+    with playwright.sync_playwright() as manager:
+        browser = _launch(manager, "chromium")
+        plain = browser.new_page()
+        bodies: list[Any] = []
+        plain.on("response", lambda response: bodies.append(response))
+        plain.goto(origin)
+        # The plain address shows the page, without a terminal or its token.
+        assert "SEPARATE_SKETCH_LOG" in plain.locator("#output").inner_text()
+        assert len(bodies) >= 3
+        assert all(token not in response.text() for response in bodies)
+        plain.locator("#terminal-open").click()
+        playwright.expect(plain.locator(status)).to_contain_text(
+            "open the link that fastled printed"
+        )
+        # Pasting the link into that tab is enough; it does not reload the page.
+        plain.locator("#terminal-close").click()
+        plain.evaluate("link => { location.href = link; }", link)
+        plain.wait_for_function("location.hash === ''")
+        plain.locator("#terminal-open").click()
+        playwright.expect(plain.locator(status)).to_contain_text("Connected")
+
+        page = browser.new_context().new_page()
+        page.goto(link + "&keep=1")
+        assert page.url == f"{origin}/#keep=1"
+        page.goto("about:blank")
+        page.goto(origin)
+        page.reload()
+        assert token not in page.url
+        page.locator("#terminal-open").click()
+        playwright.expect(page.locator(status)).to_contain_text("Connected")
+        browser.close()
+
+
+def test_developer_tools_still_read_source_files(terminal_server: Any) -> None:
+    """The browser itself fetches the files that a source map names."""
+    playwright = _require("playwright.sync_api")
+    link, _, _ = terminal_server
+    origin = link.split("/#")[0]
+    with playwright.sync_playwright() as manager:
+        browser = _launch(manager, "chromium")
+        page = browser.new_page()
+        page.goto(link)
+        tools = page.context.new_cdp_session(page)
+        frame = tools.send("Page.getFrameTree")["frameTree"]["frame"]["id"]
+        # The call that the developer tools make for a source file.
+        resource = tools.send(
+            "Network.loadNetworkResource",
+            {
+                "frameId": frame,
+                "url": f"{origin}/sketchsource/demo.ino",
+                "options": {"disableCache": True, "includeCredentials": True},
+            },
+        )["resource"]
+        assert resource["success"], resource
+        chunk = tools.send("IO.read", {"handle": resource["stream"]})
+        data = chunk["data"]
+        if chunk.get("base64Encoded"):
+            data = base64.b64decode(data).decode()
+        assert data == SOURCE_TEXT
+        browser.close()
+
+
+def test_server_answers_only_its_own_pages(terminal_server: Any) -> None:
+    playwright = _require("playwright.sync_api")
+    link, _, _ = terminal_server
+    origin = link.split("/#")[0]
+
+    class Page(http.server.BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html")
+            self.end_headers()
+            self.wfile.write(b"<h1>another site</h1>")
+
+        def log_message(self, format: str, *args: Any) -> None:
+            pass
+
+    other = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Page)
+    threading.Thread(target=other.serve_forever, daemon=True).start()
+    try:
+        with playwright.sync_playwright() as manager:
+            browser = _launch(manager, "chromium")
+            page = browser.new_page()
+            page.goto(f"http://127.0.0.1:{other.server_port}/")
+            results = page.evaluate(
+                """async origin => {
+                const results = {};
+                for (const path of ['/', '/fixture.js', '/sketchsource/demo.ino',
+                                    '/debug/source-roots', '/dwarfsource', '/build-stream']) {
+                    const options = path === '/dwarfsource' ? {
+                        method: 'POST',
+                        headers: {'Content-Type': 'application/json'},
+                        body: JSON.stringify({path: 'sketchsource/demo.ino'}),
+                    } : {};
+                    try {
+                        const response = await fetch(origin + path, options);
+                        results[path] = 'read ' + response.status;
+                    } catch (error) {
+                        results[path] = 'blocked';
+                    }
+                }
+                results.script = await new Promise(resolve => {
+                    const script = document.createElement('script');
+                    script.onload = () => resolve('loaded');
+                    script.onerror = () => resolve('blocked');
+                    script.src = origin + '/fixture.js';
+                    document.head.append(script);
+                });
+                return results;
+            }""",
+                origin,
+            )
+            assert set(results.values()) == {"blocked"}, results
+            browser.close()
+    finally:
+        other.shutdown()
+
+
 # A foreground program that stops reading its terminal, prints a readiness
 # marker, and outlives the test by a wide margin. The marker is split in the
 # typed command so the shell's echo of that command cannot satisfy the wait.
@@ -353,7 +535,8 @@ else:
     BLOCKING_PROGRAM = "sleep"
 
 BLOCKED_WRITERS_SCRIPT = """async command => {
-    const url = location.origin.replace('http:', 'ws:') + '/terminal/ws';
+    const url = location.origin.replace('http:', 'ws:') + '/terminal/ws'
+        + '?token=' + sessionStorage.getItem('fastled.terminal.run');
     for (let i = 0; i < 4; i++) {
         await new Promise((resolve, reject) => {
             const ws = new WebSocket(url);
@@ -475,6 +658,7 @@ def test_terminal_240_disconnect_with_blocked_stdin(
 AGENT_CLIENT_SCRIPT = """async ({command, reattach, settleMs}) => {
     const url = new URL('/terminal/ws', location.href);
     url.protocol = location.protocol === 'https:' ? 'wss:' : 'ws:';
+    url.searchParams.set('token', sessionStorage.getItem('fastled.terminal.run'));
     if (reattach) url.searchParams.set('reattach', reattach);
     return await new Promise((resolve, reject) => {
         const ws = new WebSocket(url);

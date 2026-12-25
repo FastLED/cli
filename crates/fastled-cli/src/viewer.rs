@@ -134,6 +134,10 @@ pub struct ViewerLaunchOptions {
 
 const MAX_STDERR_LINES: usize = 64;
 
+/// Hands the viewer the part of its URL after `#`, which holds tokens. Not an
+/// argument: those show in the process list.
+pub const URL_FRAGMENT_ENV: &str = "FASTLED_VIEWER_URL_FRAGMENT";
+
 /// The kernel owns native containment and process-handle lifetimes.
 pub struct ViewerProcess {
     child: SpawnedChild,
@@ -257,7 +261,9 @@ fn spawn_stderr_collector(
 
 fn viewer_command(binary: &Path, url: &str, options: ViewerLaunchOptions) -> Command {
     let mut command = Command::new(binary);
-    command.arg("--internal-viewer").arg(url);
+    let (page, fragment) = url.split_once('#').unwrap_or((url, ""));
+    command.arg("--internal-viewer").arg(page);
+    command.env(URL_FRAGMENT_ENV, fragment);
     if let Some(width) = options.width {
         command.arg("--viewer-width").arg(width.to_string());
     }
@@ -508,6 +514,19 @@ mod tests {
             .map(|arg| arg.to_string_lossy().into_owned())
             .collect::<Vec<_>>();
         assert_eq!(args, vec!["--internal-viewer", "http://127.0.0.1:8089"]);
+    }
+
+    #[test]
+    fn viewer_command_keeps_tokens_out_of_the_arguments() {
+        let command = viewer_command(
+            Path::new(FASTLED_EXE_NAMES[0]),
+            "http://127.0.0.1:8089/#fastled-terminal=c0ffee",
+            ViewerLaunchOptions::default(),
+        );
+        assert!(!format!("{:?}", command.get_args()).contains("c0ffee"));
+        assert!(command.get_envs().any(|(name, value)| {
+            name == URL_FRAGMENT_ENV && value == Some("fastled-terminal=c0ffee".as_ref())
+        }));
     }
 
     #[test]

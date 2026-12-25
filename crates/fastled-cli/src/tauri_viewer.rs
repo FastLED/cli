@@ -27,15 +27,20 @@ const TEST_CAPABILITY_SCRIPT: &str = r#"
 
 /// Forwards `console.*`, uncaught errors, unhandled rejections, and failed
 /// fetches to the FastLED HTTP server, which echoes them to stderr.
-const LOG_FORWARD_SCRIPT: &str = r#"
+///
+/// It starts by keeping the run token, which the server asks for.
+const LOG_FORWARD_SCRIPT: &str = concat!(
+    include_str!("run_token.js"),
+    r#"
 (() => {
   const pending = window.__fastled_test_pending_logs = new Set();
   const send = (line) => {
     try {
-      const headers = window.__fastled_test_token
-        ? { 'Authorization': 'Bearer ' + window.__fastled_test_token }
-        : {};
-      const request = fetch('/viewer-log', { method: 'POST', headers, body: line }).catch(() => {});
+      const token = window.__fastled_test_token || sessionStorage.getItem('fastled.terminal.run');
+      const headers = token ? { 'Authorization': 'Bearer ' + token } : {};
+      // Outside a test the server accepts 64 KiB; one UTF-16 unit is at most 3 bytes.
+      const body = window.__fastled_test_token ? line : line.slice(0, 21000);
+      const request = fetch('/viewer-log', { method: 'POST', headers, body }).catch(() => {});
       pending.add(request);
       request.finally(() => pending.delete(request));
     } catch (_) {}
@@ -71,7 +76,8 @@ const LOG_FORWARD_SCRIPT: &str = r#"
     }
   };
 })();
-"#;
+"#
+);
 
 /// Runs before page JavaScript. It forces WebGL drawing-buffer preservation,
 /// waits for a real rendered canvas, then follows the host-provided schedule.
@@ -392,7 +398,10 @@ const EXTERNAL_LINK_SCRIPT: &str = r#"
     event.preventDefault();
     fetch('/open-external', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: {
+        'Content-Type': 'application/json',
+        'Authorization': 'Bearer ' + sessionStorage.getItem('fastled.terminal.run')
+      },
       body: JSON.stringify({ url: href })
     }).catch(() => {});
   }, true);
@@ -663,7 +672,12 @@ mod linux_window {
     }
 }
 
-fn run_viewer(options: ViewerOptions) -> Result<(), String> {
+fn run_viewer(mut options: ViewerOptions) -> Result<(), String> {
+    if let Ok(fragment) = std::env::var(fastled_cli::viewer::URL_FRAGMENT_ENV) {
+        if !fragment.is_empty() {
+            options.url = format!("{}#{fragment}", options.url);
+        }
+    }
     let bootstrap = WebviewPageBootstrap::new(&bootstrap_source(
         options.inject_test_runtime,
         cfg!(target_os = "windows"),
@@ -756,6 +770,7 @@ mod tests {
         assert!(WINDOWS_ZOOM_SCRIPT.contains("0.92 / scale"));
         assert!(!WINDOWS_ZOOM_SCRIPT.contains("devicePixelRatio"));
         assert!(EXTERNAL_LINK_SCRIPT.contains("/open-external"));
+        assert!(EXTERNAL_LINK_SCRIPT.contains("sessionStorage.getItem('fastled.terminal.run')"));
         assert!(WebviewPageBootstrap::new(&windows).is_ok());
     }
 
@@ -779,7 +794,11 @@ mod tests {
     #[test]
     fn log_forward_script_targets_server_endpoint() {
         assert!(LOG_FORWARD_SCRIPT.contains("/viewer-log"));
-        assert!(LOG_FORWARD_SCRIPT.contains("Bearer ' + window.__fastled_test_token"));
+        assert!(LOG_FORWARD_SCRIPT.contains("window.__fastled_test_token ||"));
+        assert!(LOG_FORWARD_SCRIPT.contains("sessionStorage.getItem('fastled.terminal.run')"));
+        // A test needs every line for `--test-exit-on-error`.
+        assert!(LOG_FORWARD_SCRIPT
+            .contains("window.__fastled_test_token ? line : line.slice(0, 21000)"));
         assert!(LOG_FORWARD_SCRIPT.contains("unhandledrejection"));
         assert!(LOG_FORWARD_SCRIPT.contains("window.addEventListener('error'"));
     }
