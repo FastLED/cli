@@ -295,12 +295,17 @@ pub fn launch_tauri_viewer_sized(
     )
 }
 
-pub(crate) fn launch_tauri_test_viewer(url: &str) -> Result<ViewerProcess> {
+pub(crate) fn launch_tauri_test_viewer(
+    url: &str,
+    width: Option<u32>,
+    height: Option<u32>,
+) -> Result<ViewerProcess> {
     launch_tauri_viewer_with_launch_options(
         url,
         ViewerLaunchOptions {
+            width,
+            height,
             inject_test_runtime: true,
-            ..ViewerLaunchOptions::default()
         },
     )
 }

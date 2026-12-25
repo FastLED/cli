@@ -616,17 +616,27 @@ mod linux_window {
             }
 
             if work.width > 0 && work.height > 0 {
-                let max_w = (f64::from(work.width) * 0.92).max(640.0);
-                let max_h = (f64::from(work.height) * 0.92).max(480.0);
-                target_w = target_w.min(max_w);
-                target_h = target_h.min(max_h);
+                (
+                    fit_dimension(target_w, 320.0, f64::from(work.width)),
+                    fit_dimension(target_h, 240.0, f64::from(work.height)),
+                )
+            } else {
+                (
+                    fit_dimension(target_w, 320.0, f64::INFINITY),
+                    fit_dimension(target_h, 240.0, f64::INFINITY),
+                )
             }
-
-            (
-                target_w.round().clamp(320.0, 16384.0) as u32,
-                target_h.round().clamp(240.0, 16384.0) as u32,
-            )
         }
+    }
+
+    /// Cap a window dimension at 92% of the work area. The public minimum
+    /// applies only where the work area has room for it.
+    pub(super) fn fit_dimension(target: f64, minimum: f64, work_area: f64) -> u32 {
+        target
+            .min(work_area * 0.92)
+            .max(minimum.min(work_area))
+            .clamp(1.0, 16384.0)
+            .round() as u32
     }
 
     unsafe extern "C" fn present_toplevel_windows(_data: *mut c_void) -> c_int {
@@ -747,6 +757,23 @@ mod tests {
         assert!(!WINDOWS_ZOOM_SCRIPT.contains("devicePixelRatio"));
         assert!(EXTERNAL_LINK_SCRIPT.contains("/open-external"));
         assert!(WebviewPageBootstrap::new(&windows).is_ok());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn window_dimensions_stay_inside_the_work_area() {
+        use linux_window::fit_dimension;
+        // Roomy work area: the request wins.
+        assert_eq!(fit_dimension(1280.0, 320.0, 1920.0), 1280);
+        // Smaller work area: 92% of it.
+        assert_eq!(fit_dimension(1280.0, 320.0, 600.0), 552);
+        assert_eq!(fit_dimension(860.0, 240.0, 400.0), 368);
+        // The minimum yields to a work area that is smaller still.
+        assert_eq!(fit_dimension(1280.0, 320.0, 330.0), 320);
+        assert_eq!(fit_dimension(1280.0, 320.0, 300.0), 300);
+        // Unknown work area: only the public limits apply.
+        assert_eq!(fit_dimension(100.0, 320.0, f64::INFINITY), 320);
+        assert_eq!(fit_dimension(99999.0, 320.0, f64::INFINITY), 16384);
     }
 
     #[test]

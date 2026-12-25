@@ -955,7 +955,7 @@ fn open_external_url(state: &AppState, request: &Request) -> Reply {
         Ok(body) => body.trim(),
         Err(_) => return text(400, "invalid UTF-8 body"),
     };
-    let candidate = match json::parse(body.as_bytes()) {
+    let candidate = match json::parse_members(body.as_bytes()) {
         Ok(Value::ObjectMembers(members)) => members
             .into_iter()
             .find_map(|(key, value)| match (key.as_str(), value) {
@@ -2250,7 +2250,8 @@ mod tests {
                 .await;
                 assert!(resp.starts_with("HTTP/1.1 415"), "{resp}");
 
-                // Same-origin JSON with non-HTTPS scheme -> 400 (does not spawn browser)
+                // Same-origin JSON with non-HTTPS scheme -> 400 (does not spawn browser).
+                // The reason shows that the URL was read out of the JSON payload.
                 let bad_url = r#"{"url":"http://example.com"}"#;
                 let resp = raw_http(
                     addr,
@@ -2261,6 +2262,7 @@ mod tests {
                 )
                 .await;
                 assert!(resp.starts_with("HTTP/1.1 400"), "{resp}");
+                assert!(!resp.contains("invalid JSON payload"), "{resp}");
             });
     }
 }

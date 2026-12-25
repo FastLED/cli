@@ -81,6 +81,8 @@ Useful flags:
 
 Set `FASTLED_VIEWER_LOGS=1` to forward the viewer window's browser console output (`console.*`, uncaught errors, failed fetches) to the terminal's stderr, prefixed with `[viewer]` — useful when diagnosing a blank or broken viewer.
 
+Set `FASTLED_VIEWER_WIDTH` and `FASTLED_VIEWER_HEIGHT` to change the initial viewer window size; `--viewer-width` and `--viewer-height` take priority over them.
+
 ### Testing your sketch from CI or an agent
 
 The shipped viewer can render a sketch, capture its canvas, collect browser

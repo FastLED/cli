@@ -33,6 +33,34 @@ fn install_sigterm_handler() {
 #[cfg(not(unix))]
 fn install_sigterm_handler() {}
 
+/// Serve until Ctrl+C, SIGTERM, or, when there is one, the viewer window closing.
+async fn wait_for_shutdown<E>(
+    interrupt: impl Future<Output = Result<(), E>>,
+    mut viewer: Option<&mut viewer::ViewerProcess>,
+) -> ExitCode {
+    let mut interrupt = std::pin::pin!(interrupt);
+    loop {
+        if sigterm_received() {
+            println!("\nReceived SIGTERM; shutting down.");
+            return ExitCode::from(143);
+        }
+        if async_engine::timeout(std::time::Duration::from_millis(150), &mut interrupt)
+            .await
+            .is_ok()
+        {
+            println!("\nShutting down...");
+            return ExitCode::SUCCESS;
+        }
+        if viewer
+            .as_deref_mut()
+            .is_some_and(|viewer| !viewer.is_alive())
+        {
+            println!("\nViewer window closed; shutting down.");
+            return ExitCode::SUCCESS;
+        }
+    }
+}
+
 fn sigterm_received() -> bool {
     #[cfg(unix)]
     {
@@ -183,8 +211,7 @@ pub(crate) fn compile_and_serve(dir: &str, cli: &Cli) -> ExitCode {
             Ok(w) => w,
             Err(e) => {
                 eprintln!("fastled: file watcher failed: {e}");
-                rt.wait_for_interrupt().await.ok();
-                return ExitCode::SUCCESS;
+                return wait_for_shutdown(rt.wait_for_interrupt(), Some(&mut viewer)).await;
             }
         };
         let rx = file_watcher.start();
@@ -455,7 +482,11 @@ pub(crate) fn compile_and_test(dir: &str, cli: &Cli) -> ExitCode {
             eprintln!("fastled: production test interrupted");
             return test_exit(TestOutcome::Interrupted);
         }
-        let mut viewer = match viewer::launch_tauri_test_viewer(&url) {
+        let mut viewer = match viewer::launch_tauri_test_viewer(
+            &url,
+            cli.viewer_width,
+            cli.viewer_height,
+        ) {
             Ok(process) => process,
             Err(error) => {
                 eprintln!("fastled: Tauri test viewer failed: {error:#}");
@@ -926,7 +957,7 @@ pub(crate) fn serve_directory(
         println!("Press Ctrl+C to stop...");
 
         install_sigterm_handler();
-        let viewer = if launch_viewer {
+        let mut viewer = if launch_viewer {
             match viewer::launch_tauri_viewer_sized(&url, viewer_width, viewer_height) {
                 Ok(process) => Some(process),
                 Err(e) => {
@@ -938,52 +969,7 @@ pub(crate) fn serve_directory(
             None
         };
 
-        let mut serve_exit = ExitCode::SUCCESS;
-        match viewer {
-            Some(mut viewer) => {
-                // Exit on Ctrl+C, SIGTERM, or when the viewer window is closed.
-                let ctrl_c = rt.wait_for_interrupt();
-                let mut ctrl_c = std::pin::pin!(ctrl_c);
-                loop {
-                    if sigterm_received() {
-                        println!("\nReceived SIGTERM; shutting down.");
-                        serve_exit = ExitCode::from(143);
-                        break;
-                    }
-                    if async_engine::timeout(std::time::Duration::from_millis(150), &mut ctrl_c)
-                        .await
-                        .is_ok()
-                    {
-                        println!("\nShutting down...");
-                        break;
-                    }
-                    if !viewer.is_alive() {
-                        println!("\nViewer window closed; shutting down.");
-                        break;
-                    }
-                }
-            }
-            None => {
-                // Headless serve has no viewer to watch; run until Ctrl+C or SIGTERM.
-                let ctrl_c = rt.wait_for_interrupt();
-                let mut ctrl_c = std::pin::pin!(ctrl_c);
-                loop {
-                    if sigterm_received() {
-                        println!("\nReceived SIGTERM; shutting down.");
-                        serve_exit = ExitCode::from(143);
-                        break;
-                    }
-                    if async_engine::timeout(std::time::Duration::from_millis(150), &mut ctrl_c)
-                        .await
-                        .is_ok()
-                    {
-                        println!("\nShutting down...");
-                        break;
-                    }
-                }
-            }
-        }
-        serve_exit
+        wait_for_shutdown(rt.wait_for_interrupt(), viewer.as_mut()).await
     })
 }
 
@@ -1056,5 +1042,31 @@ mod capability_tests {
                     .bytes()
                     .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)));
             });
+    }
+}
+
+#[cfg(all(test, unix))]
+mod shutdown_tests {
+    use super::*;
+
+    /// A wait that only watches Ctrl+C keeps the server and viewer alive after
+    /// SIGTERM (#306).
+    #[test]
+    fn sigterm_ends_the_wait_without_an_interrupt() {
+        let rt = async_engine::RuntimeBuilder::multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.run(async {
+            handle_sigterm(15);
+            let never = std::future::pending::<Result<(), ()>>();
+            let exit = async_engine::timeout(
+                std::time::Duration::from_secs(10),
+                wait_for_shutdown(never, None),
+            )
+            .await;
+            SIGTERM_RECEIVED.store(false, Ordering::Release);
+            assert_eq!(exit.ok(), Some(ExitCode::from(143)));
+        });
     }
 }
