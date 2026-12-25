@@ -1007,7 +1007,8 @@ fn spawn_os_browser(url: &str) -> std::io::Result<()> {
 fn open_external_url(state: &AppState, request: &Request) -> Reply {
     // Enforce same-origin + JSON content-type so arbitrary cross-origin pages
     // cannot CSRF-trigger OS browser launches (#305).
-    if !same_origin(state, request) {
+    // Another local program can forge both headers, so also require the token.
+    if !same_origin(state, request) || !has_run_token(state, request) {
         return empty(403);
     }
     let content_type = request
@@ -2541,7 +2542,7 @@ mod tests {
     }
 
     #[test]
-    fn open_external_enforces_same_origin_and_json_content_type() {
+    fn open_external_needs_the_run_token_same_origin_and_json() {
         kernal_api::async_engine::RuntimeBuilder::current_thread()
             .enable_all()
             .build()
@@ -2549,7 +2550,7 @@ mod tests {
             .run(async {
                 let dir = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
                 let handle: DebugSymbolHandle = Arc::new(RwLock::new(None));
-                let addr = start_server(
+                let server = start_server(
                     dir.path().to_path_buf(),
                     dir.path().to_path_buf(),
                     0,
@@ -2558,16 +2559,29 @@ mod tests {
                     None,
                 )
                 .await
-                .unwrap()
-        .addr;
+                .unwrap();
+                let addr = server.addr;
+                let token = format!("Authorization: {}\r\n", server.authorization().1);
                 async_engine::sleep(std::time::Duration::from_millis(50)).await;
+
+                // No token -> 403. The http:// link can never open a browser.
+                let link = r#"{"url":"http://example.com"}"#;
+                let resp = raw_http(
+                    addr,
+                    format!(
+                        "POST /open-external HTTP/1.1\r\nHost: {addr}\r\nOrigin: http://{addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{link}",
+                        link.len()
+                    ),
+                )
+                .await;
+                assert!(resp.starts_with("HTTP/1.1 403"), "{resp}");
 
                 // Missing Origin header -> 403
                 let body = r#"{"url":"https://github.com/FastLED/FastLED"}"#;
                 let resp = raw_http(
                     addr,
                     format!(
-                        "POST /open-external HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        "POST /open-external HTTP/1.1\r\nHost: {addr}\r\n{token}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                         body.len()
                     ),
                 )
@@ -2578,7 +2592,7 @@ mod tests {
                 let resp = raw_http(
                     addr,
                     format!(
-                        "POST /open-external HTTP/1.1\r\nHost: {addr}\r\nOrigin: https://evil.example\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        "POST /open-external HTTP/1.1\r\nHost: {addr}\r\nOrigin: https://evil.example\r\n{token}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                         body.len()
                     ),
                 )
@@ -2590,7 +2604,7 @@ mod tests {
                 let resp = raw_http(
                     addr,
                     format!(
-                        "POST /open-external HTTP/1.1\r\nHost: {addr}\r\nOrigin: http://{addr}\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{plain}",
+                        "POST /open-external HTTP/1.1\r\nHost: {addr}\r\nOrigin: http://{addr}\r\n{token}Content-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{plain}",
                         plain.len()
                     ),
                 )
@@ -2603,7 +2617,7 @@ mod tests {
                 let resp = raw_http(
                     addr,
                     format!(
-                        "POST /open-external HTTP/1.1\r\nHost: {addr}\r\nOrigin: http://{addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{bad_url}",
+                        "POST /open-external HTTP/1.1\r\nHost: {addr}\r\nOrigin: http://{addr}\r\n{token}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{bad_url}",
                         bad_url.len()
                     ),
                 )

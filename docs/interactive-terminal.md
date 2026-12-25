@@ -105,8 +105,8 @@ regression.
 
 Every route refuses requests that a browser sends for another website, and
 requests whose Host is not `127.0.0.1` or `localhost`. The server sends no CORS
-headers. The terminal, `/viewer-log`, `/dwarfsource` and `/debug/source-roots`
-also need the run token.
+headers. The terminal, `/viewer-log`, `/dwarfsource`, `/debug/source-roots` and
+`/open-external` also need the run token.
 
 The page, the build output (`/build-stream`) and the files in
 the sketch, FastLED and Emscripten source folders do not need the token: browsers and their developer
