@@ -247,6 +247,38 @@ def test_worker_output_reaches_the_native_log_path(running: Any, text: str) -> N
     _wait_for_console(running, text)
 
 
+def test_crashing_sketch_is_reported_once(browser: Any, app_url: str) -> None:
+    """Every frame fails the same way; the native log must not repeat it."""
+    page = browser.new_page()
+    crash = STUB_SKETCH.replace(
+        "frame += 1; return 0;", "throw new Error('loop trap');"
+    )
+    page.route(
+        "**/fastled.js",
+        lambda route: route.fulfill(body=crash, content_type="text/javascript"),
+    )
+    errors: list[str] = []
+    page.on(
+        "console",
+        lambda message: (
+            errors.append(message.text) if message.type == "error" else None
+        ),
+    )
+    try:
+        page.goto(app_url)
+        page.wait_for_event(
+            "console",
+            lambda message: "loop trap" in message.text,
+            timeout=STARTUP_TIMEOUT_MS,
+        )
+        page.wait_for_timeout(500)
+    finally:
+        page.close()
+    assert [text for text in errors if "loop trap" in text] == [
+        "Worker error: loop trap"
+    ]
+
+
 def test_concurrent_png_captures_each_get_a_picture(running: Any) -> None:
     sizes = running.evaluate("""async () => {
           const capture = () => window.fastLEDRuntime.sendMessageWithResponse(
