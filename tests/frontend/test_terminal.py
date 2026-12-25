@@ -45,23 +45,36 @@ def _serve(root: Path, extra_env: dict[str, str] | None = None) -> Any:
     served.mkdir()
     launch = root / "launch project"
     launch.mkdir()
-    html = (FRONTEND / "index.html").read_text(encoding="utf-8")
-    controls = html[html.index('    <button id="terminal-open"') :]
-    controls = controls[: controls.index('    <script type="module"')]
     (served / "index.html").write_text(
-        '<link rel="stylesheet" href="/index.css"><pre id="output"></pre>'
-        + controls
-        + '<script type="module" src="/fixture.js"></script>',
+        '<!doctype html><html lang="en"><head><meta charset="utf-8">'
+        '<link rel="stylesheet" href="/index.css"></head>'
+        '<body><div id="root"></div><pre id="output">SEPARATE_SKETCH_LOG</pre>'
+        '<script type="module" src="/fixture.js"></script></body></html>',
         encoding="utf-8",
     )
-    entry = root / "fixture.ts"
+    entry = root / "fixture.tsx"
     entry.write_text(
-        f"import {{ installTerminal }} from '{FRONTEND_IMPORT}/terminal.ts';\n"
-        f"import {{ state }} from '{FRONTEND_IMPORT}/state.ts';\n"
-        f"import {{ installConsoleOverride, customPrintFunction }} from '{FRONTEND_IMPORT}/logging_setup.ts';\n"
-        "state.containerId = 'fixture'; state.outputId = 'output';\n"
-        "state.print = customPrintFunction; installConsoleOverride();\n"
-        "console.log('SEPARATE_SKETCH_LOG'); installTerminal();\n",
+        f"import {{ useState }} from '{FRONTEND_IMPORT}/vendor/react/react.js';\n"
+        f"import {{ createRoot }} from '{FRONTEND_IMPORT}/vendor/react/react-dom-client.js';\n"
+        f"import {{ Terminal }} from '{FRONTEND_IMPORT}/vendor/xterm/build/xterm.js';\n"
+        f"import {{ FitAddon }} from '{FRONTEND_IMPORT}/vendor/xterm/build/addon-fit.js';\n"
+        f"import {{ TerminalDialog }} from '{FRONTEND_IMPORT}/src/ui/TerminalDialog.tsx';\n"
+        "(globalThis as unknown as Record<string, unknown>).__fastled_create_xterm = () => {\n"
+        "  const terminal = new Terminal({ scrollback: 5000, fontSize: 14, cursorBlink: true });\n"
+        "  const fitAddon = new FitAddon();\n"
+        "  terminal.loadAddon(fitAddon);\n"
+        "  return { terminal, fit: () => fitAddon.fit() };\n"
+        "};\n"
+        "function FixtureApp() {\n"
+        "  const [open, setOpen] = useState(false);\n"
+        "  return (\n"
+        "    <>\n"
+        "      <button id='terminal-open' type='button' onClick={() => setOpen(true)}>Terminal</button>\n"
+        "      <TerminalDialog open={open} onClose={() => setOpen(false)} />\n"
+        "    </>\n"
+        "  );\n"
+        "}\n"
+        "createRoot(document.getElementById('root')!).render(<FixtureApp />);\n",
         encoding="utf-8",
     )
     subprocess.run(
@@ -72,8 +85,13 @@ def _serve(root: Path, extra_env: dict[str, str] | None = None) -> Any:
             "--format=esm",
             "--platform=browser",
             "--target=es2021",
+            "--jsx=automatic",
+            "--alias:react=./vendor/react/react.js",
+            "--alias:react/jsx-runtime=./vendor/react/jsx-runtime.js",
+            "--alias:react-dom/client=./vendor/react/react-dom-client.js",
             f"--outfile={served}/fixture.js",
         ],
+        cwd=FRONTEND,
         check=True,
     )
     subprocess.run(

@@ -12,6 +12,14 @@ pub(crate) struct RebuildKeys {
 }
 
 impl RebuildKeys {
+    /// Restore the terminal modes. The next poll takes the keys again, unless
+    /// they were unavailable or had failed.
+    pub(crate) fn release(&mut self) {
+        if self.input.take().is_some() {
+            self.attempted = false;
+        }
+    }
+
     /// Poll once. Noninteractive stdin is optional; other errors disable this
     /// input source permanently and are reported once to the caller.
     pub(crate) fn poll(&mut self) -> io::Result<bool> {

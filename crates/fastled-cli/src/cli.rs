@@ -167,6 +167,8 @@ pub(crate) fn primary_schema() -> kernal_api::command::Command {
         .version(env!("CARGO_PKG_VERSION"))
         .optional_positional("directory", ValueKind::string())
         .option(OptionSpec::value("serve-dir", ValueKind::string()).help("Serve an existing directory without compiling."))
+        .option(OptionSpec::value("viewer-width", ValueKind::u32()).help("Initial viewer window width in logical pixels (default: $FASTLED_VIEWER_WIDTH, or 1280)."))
+        .option(OptionSpec::value("viewer-height", ValueKind::u32()).help("Initial viewer window height in logical pixels (default: $FASTLED_VIEWER_HEIGHT, or 860)."))
         .option(OptionSpec::value("terminal-cmd", ValueKind::string()).help("Run this command in the browser terminal instead of a shell (e.g. an agent)."))
         .option(OptionSpec::value("terminal-keep-alive-secs", ValueKind::string()).help("Seconds a disconnected terminal session stays reattachable (default 120 with --terminal-cmd, 0 without)."))
         .option(OptionSpec::value("init", ValueKind::string()).optional_value("__init__").help("Initialize a sketch; without a value uses the default example."))
@@ -280,6 +282,8 @@ pub(crate) fn presentation_help(arguments: &[OsString]) -> String {
         .collect::<Vec<_>>();
     let value_options = [
         "--serve-dir",
+        "--viewer-width",
+        "--viewer-height",
         "--init",
         "--link",
         "--test-wait-secs",
@@ -351,6 +355,32 @@ pub(crate) fn presentation_help(arguments: &[OsString]) -> String {
     command.render_help()
 }
 
+/// Resolve one viewer dimension: an explicit flag wins over its environment
+/// variable, and an empty variable counts as unset.
+fn viewer_dimension(
+    flag_name: &str,
+    flag: Option<u32>,
+    env_name: &str,
+    env: Option<&OsStr>,
+    minimum: u32,
+) -> Result<Option<u32>, String> {
+    let (name, value) = match (flag, env.filter(|value| !value.is_empty())) {
+        (Some(value), _) => (flag_name, value),
+        (None, Some(value)) => {
+            let value = value
+                .to_str()
+                .and_then(|value| value.trim().parse().ok())
+                .ok_or_else(|| format!("{env_name} must be an integer"))?;
+            (env_name, value)
+        }
+        (None, None) => return Ok(None),
+    };
+    if !(minimum..=16384).contains(&value) {
+        return Err(format!("{name} must be between {minimum} and 16384"));
+    }
+    Ok(Some(value))
+}
+
 pub(crate) fn primary_cli_from<I, S>(arguments: I) -> Result<Cli, String>
 where
     I: IntoIterator<Item = S>,
@@ -366,10 +396,26 @@ where
         Some("static") | None => LinkMode::Static,
         Some(_) => return Err("invalid link mode".to_owned()),
     };
+    let viewer_width = viewer_dimension(
+        "--viewer-width",
+        parsed.u32("viewer-width"),
+        "FASTLED_VIEWER_WIDTH",
+        std::env::var_os("FASTLED_VIEWER_WIDTH").as_deref(),
+        320,
+    )?;
+    let viewer_height = viewer_dimension(
+        "--viewer-height",
+        parsed.u32("viewer-height"),
+        "FASTLED_VIEWER_HEIGHT",
+        std::env::var_os("FASTLED_VIEWER_HEIGHT").as_deref(),
+        240,
+    )?;
     Ok(Cli {
         command: None,
         directory: string("directory"),
         serve_dir: string("serve-dir"),
+        viewer_width,
+        viewer_height,
         terminal_cmd: string("terminal-cmd"),
         terminal_keep_alive_secs: string("terminal-keep-alive-secs"),
         init: string("init"),
@@ -435,6 +481,10 @@ pub(crate) struct Cli {
 
     /// Serve an existing directory without compiling a sketch.
     pub(crate) serve_dir: Option<String>,
+    /// Initial viewer window width in logical pixels (default: 1280).
+    pub(crate) viewer_width: Option<u32>,
+    /// Initial viewer window height in logical pixels (default: 860).
+    pub(crate) viewer_height: Option<u32>,
     /// Command the browser terminal runs instead of a shell (#254).
     pub(crate) terminal_cmd: Option<String>,
     /// Seconds a disconnected terminal session stays reattachable (#254).
@@ -673,6 +723,30 @@ mod tests {
             management_command_from(["fastled", "source", "update", "--unknown"]),
             Err(message) if message == "invalid command-line arguments"
         ));
+    }
+
+    #[test]
+    fn viewer_dimensions_fall_back_to_the_environment() {
+        let resolve = |flag, env: Option<&str>| {
+            viewer_dimension("--viewer-width", flag, "WIDTH", env.map(OsStr::new), 320)
+        };
+        assert_eq!(resolve(None, None), Ok(None));
+        assert_eq!(resolve(None, Some("")), Ok(None));
+        assert_eq!(resolve(None, Some("1440")), Ok(Some(1440)));
+        assert_eq!(resolve(Some(800), Some("1440")), Ok(Some(800)));
+        assert_eq!(resolve(Some(800), Some("wide")), Ok(Some(800)));
+        assert_eq!(
+            resolve(None, Some("wide")),
+            Err("WIDTH must be an integer".to_owned())
+        );
+        assert_eq!(
+            resolve(None, Some("100")),
+            Err("WIDTH must be between 320 and 16384".to_owned())
+        );
+        assert_eq!(
+            resolve(Some(100), None),
+            Err("--viewer-width must be between 320 and 16384".to_owned())
+        );
     }
 
     #[test]

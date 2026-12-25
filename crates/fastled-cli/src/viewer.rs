@@ -4,9 +4,12 @@
 //! process self-spawns with a hidden `--internal-viewer` flag so packaging only
 //! needs one binary while the Tauri event loop still runs in its own process.
 
+use std::collections::VecDeque;
+use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::process::Stdio;
+use std::sync::{Arc, Mutex};
 
 use crate::error_compat::{Context, Result};
 use kernal_api::platform::process::{
@@ -121,9 +124,23 @@ pub fn viewer_available() -> bool {
 // Launch
 // ---------------------------------------------------------------------------
 
+/// Options for launching the self-hosted Tauri viewer child process.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ViewerLaunchOptions {
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+    pub inject_test_runtime: bool,
+}
+
+const MAX_STDERR_LINES: usize = 64;
+
 /// The kernel owns native containment and process-handle lifetimes.
 pub struct ViewerProcess {
     child: SpawnedChild,
+    stderr_lines: Arc<Mutex<VecDeque<String>>>,
+    stderr_thread: Option<std::thread::JoinHandle<()>>,
+    exited: bool,
+    stderr_reported: bool,
 }
 
 impl ViewerProcess {
@@ -131,23 +148,129 @@ impl ViewerProcess {
         self.child.id()
     }
 
+    /// Return recent stderr lines captured from the viewer subprocess (#304).
+    pub fn captured_stderr(&self) -> Vec<String> {
+        self.stderr_lines
+            .lock()
+            .map(|buf| buf.iter().cloned().collect())
+            .unwrap_or_default()
+    }
+
     /// Probe liveness without blocking. Observation errors stop the CLI rather
     /// than allowing it to serve indefinitely after the viewer disappears.
+    /// Surfaces any captured viewer stderr if the viewer exits with a non-zero
+    /// status so crashes and GTK/WebKit faults are never silently discarded.
     pub fn is_alive(&mut self) -> bool {
-        !matches!(self.child.try_wait(), Ok(Some(_)) | Err(_))
+        if self.exited {
+            return false;
+        }
+        match self.child.try_wait() {
+            Ok(None) => true,
+            Ok(Some(code)) => {
+                self.exited = true;
+                if let Some(handle) = self.stderr_thread.take() {
+                    let _ = handle.join();
+                }
+                if code != 0 && !self.stderr_reported {
+                    self.stderr_reported = true;
+                    eprintln!("fastled: viewer exited with code {code}");
+                    for line in self.captured_stderr() {
+                        eprintln!("[viewer-stderr] {line}");
+                    }
+                }
+                false
+            }
+            Err(_) => {
+                self.exited = true;
+                false
+            }
+        }
     }
 }
 
-fn viewer_command(binary: &Path, url: &str, inject_test_runtime: bool) -> Command {
+#[cfg(unix)]
+#[derive(Clone, Copy)]
+pub(crate) enum StopSignal {
+    /// SIGTERM, which a process may ignore.
+    Ask = 15,
+    /// SIGKILL, which it cannot.
+    Force = 9,
+}
+
+/// Stop an unreaped child, or the process group it leads.
+#[cfg(unix)]
+pub(crate) fn stop_child(pid: u32, whole_group: bool, signal: StopSignal) {
+    extern "C" {
+        fn kill(pid: std::ffi::c_int, sig: std::ffi::c_int) -> std::ffi::c_int;
+    }
+    if let Ok(pid) = std::ffi::c_int::try_from(pid) {
+        if pid > 1 {
+            // SAFETY: `kill` takes plain integers and has no memory effects.
+            unsafe {
+                kill(
+                    if whole_group { -pid } else { pid },
+                    signal as std::ffi::c_int,
+                );
+            }
+        }
+    }
+}
+
+impl Drop for ViewerProcess {
+    fn drop(&mut self) {
+        if self.exited {
+            return;
+        }
+        // Ensure the entire viewer process group (including WebKit2GTK helper
+        // processes such as WebKitWebProcess and WebKitNetworkProcess) is
+        // terminated cleanly on shutdown (#304). Only signal when unreaped so
+        // a recycled PID is never signalled.
+        #[cfg(unix)]
+        stop_child(self.child.id(), true, StopSignal::Ask);
+        let _ = self.child.kill();
+    }
+}
+
+fn spawn_stderr_collector(
+    stderr: std::process::ChildStderr,
+    buffer: Arc<Mutex<VecDeque<String>>>,
+) -> Option<std::thread::JoinHandle<()>> {
+    std::thread::Builder::new()
+        .name("fastled-viewer-stderr".into())
+        .spawn(move || {
+            let reader = BufReader::new(stderr);
+            for line in reader.lines().map_while(std::result::Result::ok) {
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                if let Ok(mut guard) = buffer.lock() {
+                    if guard.len() >= MAX_STDERR_LINES {
+                        guard.pop_front();
+                    }
+                    guard.push_back(line);
+                }
+            }
+        })
+        .ok()
+}
+
+fn viewer_command(binary: &Path, url: &str, options: ViewerLaunchOptions) -> Command {
     let mut command = Command::new(binary);
     command.arg("--internal-viewer").arg(url);
-    if inject_test_runtime {
+    if let Some(width) = options.width {
+        command.arg("--viewer-width").arg(width.to_string());
+    }
+    if let Some(height) = options.height {
+        command.arg("--viewer-height").arg(height.to_string());
+    }
+    if options.inject_test_runtime {
         command.arg("--viewer-inject-test-runtime");
     }
     command
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null());
+        .stderr(Stdio::piped());
 
     // Preserve the former unlabelled process group's discovery policy.
     #[cfg(not(windows))]
@@ -170,14 +293,43 @@ fn viewer_command(binary: &Path, url: &str, inject_test_runtime: bool) -> Comman
 /// reloads on build completion); pointing it at a directory or `fastled://`
 /// path regresses to a dead "Not Found" page (issues #151/#160).
 pub fn launch_tauri_viewer(url: &str) -> Result<ViewerProcess> {
-    launch_tauri_viewer_with_options(url, false)
+    launch_tauri_viewer_with_launch_options(url, ViewerLaunchOptions::default())
 }
 
-pub(crate) fn launch_tauri_test_viewer(url: &str) -> Result<ViewerProcess> {
-    launch_tauri_viewer_with_options(url, true)
+pub fn launch_tauri_viewer_sized(
+    url: &str,
+    width: Option<u32>,
+    height: Option<u32>,
+) -> Result<ViewerProcess> {
+    launch_tauri_viewer_with_launch_options(
+        url,
+        ViewerLaunchOptions {
+            width,
+            height,
+            inject_test_runtime: false,
+        },
+    )
 }
 
-fn launch_tauri_viewer_with_options(url: &str, inject_test_runtime: bool) -> Result<ViewerProcess> {
+pub(crate) fn launch_tauri_test_viewer(
+    url: &str,
+    width: Option<u32>,
+    height: Option<u32>,
+) -> Result<ViewerProcess> {
+    launch_tauri_viewer_with_launch_options(
+        url,
+        ViewerLaunchOptions {
+            width,
+            height,
+            inject_test_runtime: true,
+        },
+    )
+}
+
+fn launch_tauri_viewer_with_launch_options(
+    url: &str,
+    options: ViewerLaunchOptions,
+) -> Result<ViewerProcess> {
     if !url.starts_with("http://") && !url.starts_with("https://") {
         crate::error_compat::bail!(
             "viewer must be launched with an http(s) URL pointing at the FastLED server, got: {url}"
@@ -187,17 +339,28 @@ fn launch_tauri_viewer_with_options(url: &str, inject_test_runtime: bool) -> Res
     let binary =
         find_tauri_viewer().context("fastled binary not found; cannot launch Tauri viewer")?;
 
-    let mut command = viewer_command(&binary, url, inject_test_runtime);
+    let mut command = viewer_command(&binary, url, options);
     let stdio = SpawnStdio {
         stdin: StdioSource::Null,
         stdout: StdioSource::Null,
-        stderr: StdioSource::Null,
+        stderr: StdioSource::Pipe,
         show_console: false,
         ..SpawnStdio::default()
     };
-    let child = spawn_sync(&mut command, stdio, SyncEnvironment::Inherit)
+    let mut child = spawn_sync(&mut command, stdio, SyncEnvironment::Inherit)
         .with_context(|| format!("failed to spawn FastLED viewer from '{}'", binary.display()))?;
-    Ok(ViewerProcess { child })
+    let stderr_lines = Arc::new(Mutex::new(VecDeque::new()));
+    let stderr_thread = child
+        .stderr
+        .take()
+        .and_then(|stderr| spawn_stderr_collector(stderr, Arc::clone(&stderr_lines)));
+    Ok(ViewerProcess {
+        child,
+        stderr_lines,
+        stderr_thread,
+        exited: false,
+        stderr_reported: false,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -338,7 +501,7 @@ mod tests {
         let command = viewer_command(
             Path::new(FASTLED_EXE_NAMES[0]),
             "http://127.0.0.1:8089",
-            false,
+            ViewerLaunchOptions::default(),
         );
         let args = command
             .get_args()
@@ -348,11 +511,15 @@ mod tests {
     }
 
     #[test]
-    fn test_viewer_command_can_inject_test_runtime() {
+    fn test_viewer_command_forwards_dimensions_and_test_runtime() {
         let command = viewer_command(
             Path::new(FASTLED_EXE_NAMES[0]),
             "http://127.0.0.1:8089",
-            true,
+            ViewerLaunchOptions {
+                width: Some(1440),
+                height: Some(900),
+                inject_test_runtime: true,
+            },
         );
         let args = command
             .get_args()
@@ -363,6 +530,10 @@ mod tests {
             vec![
                 "--internal-viewer",
                 "http://127.0.0.1:8089",
+                "--viewer-width",
+                "1440",
+                "--viewer-height",
+                "900",
                 "--viewer-inject-test-runtime"
             ]
         );
@@ -404,7 +575,13 @@ mod tests {
         };
         let child =
             spawn_sync(&mut command, stdio, SyncEnvironment::Inherit).expect("spawn viewer child");
-        let mut viewer = ViewerProcess { child };
+        let mut viewer = ViewerProcess {
+            child,
+            stderr_lines: Arc::new(Mutex::new(VecDeque::new())),
+            stderr_thread: None,
+            exited: false,
+            stderr_reported: false,
+        };
 
         assert!(
             viewer.is_alive(),

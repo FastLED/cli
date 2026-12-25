@@ -164,3 +164,6 @@ logs
 .clud/loop/
 .claude/worktrees/
 .claude/scheduled_tasks.lock
+
+# Frontend type checking (npm install && npm run typecheck)
+/node_modules/

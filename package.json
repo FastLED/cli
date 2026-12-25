@@ -1,0 +1,17 @@
+{
+  "name": "fastled-cli-frontend-typecheck",
+  "private": true,
+  "description": "Type declarations for checking src/fastled/frontend. The CLI bundles the vendored runtime copies instead.",
+  "scripts": {
+    "typecheck": "tsc --noEmit -p src/fastled/frontend"
+  },
+  "devDependencies": {
+    "@fastled/gfx": "https://github.com/zackees/ledmapper/releases/download/gfx-v0.1.1/fastled-gfx-0.1.1.tgz",
+    "@types/react": "^19.0.0",
+    "@types/react-dom": "^19.0.0",
+    "@types/three": "^0.183.1",
+    "@xterm/addon-fit": "0.10.0",
+    "@xterm/xterm": "5.5.0",
+    "typescript": "^5.7.0"
+  }
+}

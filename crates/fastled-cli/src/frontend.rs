@@ -257,6 +257,10 @@ fn copy_tree(src: &Path, dst: &Path) -> Result<()> {
 
 fn run_esbuild(esbuild: &Path, source_dir: &Path, args: &[String]) -> Result<()> {
     let status = Command::new(esbuild)
+        .arg("--alias:react=./vendor/react/react.js")
+        .arg("--alias:react/jsx-runtime=./vendor/react/jsx-runtime.js")
+        .arg("--alias:react-dom/client=./vendor/react/react-dom-client.js")
+        .arg("--alias:@fastled/gfx/core=./vendor/gfx/core.mjs")
         .arg("--alias:three=./vendor/three/build/three.module.js")
         .args(args)
         .current_dir(source_dir)
@@ -311,6 +315,9 @@ fn build_dist(source_dir: &Path) -> Result<PathBuf> {
             "--format=esm".to_string(),
             "--platform=browser".to_string(),
             "--target=es2021".to_string(),
+            "--jsx=automatic".to_string(),
+            "--minify".to_string(),
+            "--define:process.env.NODE_ENV=\"production\"".to_string(),
             "--sourcemap".to_string(),
             format!("--outfile={}", app_out.display()),
             "--log-level=warning".to_string(),
@@ -331,6 +338,8 @@ fn build_dist(source_dir: &Path) -> Result<PathBuf> {
             "--format=esm".to_string(),
             "--platform=browser".to_string(),
             "--target=es2021".to_string(),
+            "--minify".to_string(),
+            "--define:process.env.NODE_ENV=\"production\"".to_string(),
             "--sourcemap".to_string(),
             format!("--outfile={}", worker_out.display()),
             "--log-level=warning".to_string(),

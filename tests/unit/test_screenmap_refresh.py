@@ -4,24 +4,25 @@ Sketches that never call ``setScreenMap()`` in ``setup()`` used to leave the
 viewer with an empty canvas: the frontend only asked the wasm module for
 screen-map data once, right after setup, and a strip added later (or a strip
 whose layout arrives after that first read) never got picked up. These tests
-pin the source-level contract for the fix: a shared strip-layout helper
-module, a worker-side refresh that runs before each frame is rendered, and a
-fixture wired into the wheel smoke test so a regression is caught in CI.
+pin the source-level contract for the unified React + strict TypeScript worker
+(#250, #305, #5731).
 """
 
 from pathlib import Path
 
 root = Path(__file__).resolve().parents[2]
 
-FRONTEND = root / "src/fastled/frontend/modules/core"
-WORKER = FRONTEND / "fastled_background_worker.ts"
-SYNC = FRONTEND / "screenmap_sync.ts"
+FRONTEND = root / "src/fastled/frontend"
+WORKER = FRONTEND / "modules/core/fastled_background_worker.ts"
+SYNC = FRONTEND / "src/engine/screenmapSync.ts"
+SYNC_COMPAT = FRONTEND / "modules/core/screenmap_sync.ts"
 SMOKE = root / "ci/smoke_installed_wheel.sh"
 FIXTURE = root / "tests/fixtures/wasm_no_screenmap/wasm_no_screenmap.ino"
 
 
 def test_screenmap_sync_module_exports_layout_helpers() -> None:
     assert SYNC.is_file(), f"missing {SYNC}"
+    assert SYNC_COMPAT.is_file(), f"missing {SYNC_COMPAT}"
     text = SYNC.read_text(encoding="utf-8")
     assert "export function stripHasLayout(" in text
     assert "export function findStripsMissingLayout(" in text
@@ -31,7 +32,7 @@ def test_screenmap_sync_module_exports_layout_helpers() -> None:
 
 def test_worker_refetches_screenmaps_for_strips_without_layout() -> None:
     text = WORKER.read_text(encoding="utf-8")
-    assert "import { findStripsMissingLayout } from './screenmap_sync.ts';" in text
+    assert "findStripsMissingLayout" in text
     assert "function refreshScreenMapsIfIncomplete(" in text
     assert "refreshScreenMapsIfIncomplete(frameData);" in text
     assert (
@@ -41,14 +42,14 @@ def test_worker_refetches_screenmaps_for_strips_without_layout() -> None:
 
 def test_worker_refresh_runs_before_the_frame_is_rendered() -> None:
     worker_text = WORKER.read_text(encoding="utf-8")
-    start = worker_text.index("async function executeFrameLoop(")
-    end = worker_text.index("function extractFrameData(")
+    start = worker_text.index("function stepFrame(")
+    end = worker_text.index("function startLoop(")
     slice_ = worker_text[start:end]
 
     frame_data_index = slice_.index("const frameData = extractFrameData();")
     refresh_index = slice_.index("refreshScreenMapsIfIncomplete(frameData);")
     post_index = slice_.index("postFrameToMainThread(frameData)")
-    render_index = slice_.index("graphicsManager.updateCanvas(frameData)")
+    render_index = slice_.index("state.renderer.updateCanvas(frameData)")
 
     assert (
         frame_data_index < refresh_index
@@ -64,9 +65,9 @@ def test_worker_refresh_runs_before_the_frame_is_rendered() -> None:
 def test_worker_keeps_the_push_based_screenmap_update_path() -> None:
     text = WORKER.read_text(encoding="utf-8")
     assert "case 'screenmap_update':" in text
-    assert "function handleScreenMapUpdate(payload)" in text
+    assert "function applyScreenMaps(" in text
     assert (
-        "Object.assign({}, workerState.screenMaps, screenMapData)" in text
+        "{ ...state.screenMaps, ...next }" in text
     ), "late refresh must merge, not replace, pushed screenmap layouts"
 
 
@@ -74,15 +75,13 @@ def test_worker_does_not_reintroduce_a_single_shot_screenmap_read() -> None:
     worker_text = WORKER.read_text(encoding="utf-8")
     assert "function fetchScreenMapsFromWasm(" in worker_text
     assert (
-        worker_text.count("getScreenMapData(screenMapSizePtr)") == 1
+        worker_text.count("readJsonFromWasm(state.getScreenMapData)") == 1
     ), "the post-setup read and the late refresh must share one helper"
 
 
 def test_no_screenmap_render_check_is_wired_into_the_wheel_smoke() -> None:
     assert FIXTURE.is_file(), f"missing {FIXTURE}"
     fixture_text = FIXTURE.read_text(encoding="utf-8")
-    # Strip `//` comments: the fixture's header explains why it must not call
-    # setScreenMap(), so only the executable lines are checked.
     fixture_code = "\n".join(
         line.split("//", 1)[0] for line in fixture_text.splitlines()
     )

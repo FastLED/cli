@@ -377,6 +377,28 @@ const TEST_RUNTIME_SCRIPT: &str = r#"
 })();
 "#;
 
+/// Intercepts `target="_blank"` external HTTPS links (e.g. Mapper -> ledmapper.com)
+/// and forwards them to the FastLED server's `/open-external` endpoint so they
+/// open in the user's default OS browser instead of triggering WebKit's popup
+/// rejection (#305).
+const EXTERNAL_LINK_SCRIPT: &str = r#"
+(() => {
+  window.__fastled_cli_host = true;
+  document.addEventListener('click', (event) => {
+    const target = event.target && event.target.closest ? event.target.closest('a[href]') : null;
+    if (!target) return;
+    const href = target.getAttribute('href') || '';
+    if (!href.startsWith('https://')) return;
+    event.preventDefault();
+    fetch('/open-external', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ url: href })
+    }).catch(() => {});
+  }, true);
+})();
+"#;
+
 // Product policy, not a kernel default. WebKitGTK/WKWebView must not receive
 // this Windows-specific compensation. Native scale is not browser zoom/DPR.
 const WINDOWS_ZOOM_SCRIPT: &str = r#"
@@ -396,6 +418,7 @@ fn bootstrap_source(test_runtime: bool, windows: bool) -> String {
         source.push_str(TEST_CAPABILITY_SCRIPT);
     }
     source.push_str(LOG_FORWARD_SCRIPT);
+    source.push_str(EXTERNAL_LINK_SCRIPT);
     if test_runtime {
         source.push_str(TEST_RUNTIME_SCRIPT);
     }
@@ -415,9 +438,232 @@ impl Drop for ViewerExitRequest {
     }
 }
 
+#[cfg(target_os = "linux")]
+mod linux_window {
+    use std::ffi::{c_char, c_int, c_uchar, c_uint, c_void, CStr};
+
+    const FASTLED_ICON_PNG: &[u8] = include_bytes!("../icons/icon.png");
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct GdkRectangle {
+        x: c_int,
+        y: c_int,
+        width: c_int,
+        height: c_int,
+    }
+
+    #[repr(C)]
+    struct GList {
+        data: *mut c_void,
+        next: *mut GList,
+        _prev: *mut GList,
+    }
+
+    #[repr(C)]
+    struct GTypeInstance {
+        g_class: *const GTypeClass,
+    }
+
+    #[repr(C)]
+    struct GTypeClass {
+        g_type: usize,
+    }
+
+    extern "C" {
+        fn g_set_prgname(prgname: *const c_char);
+        fn gdk_display_get_default() -> *mut c_void;
+        fn gdk_display_get_primary_monitor(display: *mut c_void) -> *mut c_void;
+        fn gdk_display_get_monitor(display: *mut c_void, monitor_num: c_int) -> *mut c_void;
+        fn gdk_monitor_get_workarea(monitor: *mut c_void, workarea: *mut GdkRectangle);
+        fn gdk_monitor_get_scale_factor(monitor: *mut c_void) -> c_int;
+        fn gtk_settings_get_default() -> *mut c_void;
+        fn g_object_get(object: *mut c_void, first_property_name: *const c_char, ...);
+        fn g_object_set(object: *mut c_void, first_property_name: *const c_char, ...);
+        fn g_type_name(g_type: usize) -> *const c_char;
+        fn gdk_pixbuf_loader_new() -> *mut c_void;
+        fn gdk_pixbuf_loader_write(
+            loader: *mut c_void,
+            buf: *const c_uchar,
+            count: usize,
+            err: *mut *mut c_void,
+        ) -> c_int;
+        fn gdk_pixbuf_loader_close(loader: *mut c_void, err: *mut *mut c_void) -> c_int;
+        fn gdk_pixbuf_loader_get_pixbuf(loader: *mut c_void) -> *mut c_void;
+        fn gtk_window_set_default_icon(icon: *mut c_void);
+        fn g_object_unref(object: *mut c_void);
+        fn g_error_free(error: *mut c_void);
+        fn gtk_window_list_toplevels() -> *mut GList;
+        fn gtk_window_present(window: *mut c_void);
+        fn g_list_free(list: *mut GList);
+        fn g_timeout_add(
+            interval_ms: c_uint,
+            function: unsafe extern "C" fn(*mut c_void) -> c_int,
+            data: *mut c_void,
+        ) -> c_uint;
+    }
+
+    /// Set a consistent GTK/Wayland app_id (`io.fastled.viewer`) before GTK
+    /// initializes so compositors match window rules, taskbar grouping, and
+    /// WM_CLASS reliably (#303).
+    pub(super) fn set_program_app_id() {
+        unsafe {
+            g_set_prgname(c"io.fastled.viewer".as_ptr());
+        }
+    }
+
+    /// Install the embedded FastLED icon in-memory as the GTK default window
+    /// icon (no temporary file needed) and prefer dark GTK theme (#303).
+    pub(super) fn install_default_icon() {
+        unsafe {
+            let settings = gtk_settings_get_default();
+            if !settings.is_null() {
+                g_object_set(
+                    settings,
+                    c"gtk-application-prefer-dark-theme".as_ptr(),
+                    1 as c_int,
+                    std::ptr::null::<c_void>(),
+                );
+            }
+            let loader = gdk_pixbuf_loader_new();
+            if loader.is_null() {
+                return;
+            }
+            let mut err: *mut c_void = std::ptr::null_mut();
+            let wrote = gdk_pixbuf_loader_write(
+                loader,
+                FASTLED_ICON_PNG.as_ptr(),
+                FASTLED_ICON_PNG.len(),
+                &mut err,
+            );
+            if !err.is_null() {
+                g_error_free(err);
+                err = std::ptr::null_mut();
+            }
+            let closed = gdk_pixbuf_loader_close(loader, &mut err);
+            if !err.is_null() {
+                g_error_free(err);
+            }
+            if wrote != 0 && closed != 0 {
+                let pixbuf = gdk_pixbuf_loader_get_pixbuf(loader);
+                if !pixbuf.is_null() {
+                    gtk_window_set_default_icon(pixbuf);
+                }
+            }
+            g_object_unref(loader);
+        }
+    }
+
+    /// Compute the GTK default window dimensions in GTK's coordinate space:
+    /// - Under XWayland (`GdkX11Display` + `scale_factor == 1` + fractional
+    ///   `gtk-xft-dpi > 96*1024`), KWin scales X11 windows down by
+    ///   `xft_dpi / 96`, shrinking 800x600 to 410x336 (#303). Scale requested
+    ///   logical dimensions by `xft_scale` so the window lands at the intended
+    ///   logical desktop size.
+    /// - Clamp both Wayland and X11 windows to 92% of the primary monitor work
+    ///   area so they never overflow smaller displays.
+    pub(super) fn resolve_window_dimensions(requested_w: u32, requested_h: u32) -> (u32, u32) {
+        unsafe {
+            let display = gdk_display_get_default();
+            if display.is_null() {
+                return (requested_w, requested_h);
+            }
+            let display_type = {
+                let inst = display as *const GTypeInstance;
+                let g_class = (*inst).g_class;
+                if g_class.is_null() {
+                    ""
+                } else {
+                    let name_ptr = g_type_name((*g_class).g_type);
+                    if name_ptr.is_null() {
+                        ""
+                    } else {
+                        CStr::from_ptr(name_ptr).to_str().unwrap_or("")
+                    }
+                }
+            };
+            let mut monitor = gdk_display_get_primary_monitor(display);
+            if monitor.is_null() {
+                monitor = gdk_display_get_monitor(display, 0);
+            }
+            let mut work = GdkRectangle::default();
+            let scale_factor = if !monitor.is_null() {
+                gdk_monitor_get_workarea(monitor, &mut work);
+                gdk_monitor_get_scale_factor(monitor).max(1)
+            } else {
+                1
+            };
+
+            let mut target_w = f64::from(requested_w);
+            let mut target_h = f64::from(requested_h);
+
+            if display_type == "GdkX11Display" && scale_factor == 1 {
+                let settings = gtk_settings_get_default();
+                if !settings.is_null() {
+                    let mut xft_dpi: c_int = -1;
+                    g_object_get(
+                        settings,
+                        c"gtk-xft-dpi".as_ptr(),
+                        &mut xft_dpi as *mut c_int,
+                        std::ptr::null::<c_void>(),
+                    );
+                    if xft_dpi > 96 * 1024 {
+                        let xft_scale = (f64::from(xft_dpi) / (96.0 * 1024.0)).clamp(1.0, 3.0);
+                        target_w *= xft_scale;
+                        target_h *= xft_scale;
+                    }
+                }
+            }
+
+            if work.width > 0 && work.height > 0 {
+                (
+                    fit_dimension(target_w, 320.0, f64::from(work.width)),
+                    fit_dimension(target_h, 240.0, f64::from(work.height)),
+                )
+            } else {
+                (
+                    fit_dimension(target_w, 320.0, f64::INFINITY),
+                    fit_dimension(target_h, 240.0, f64::INFINITY),
+                )
+            }
+        }
+    }
+
+    /// Cap a window dimension at 92% of the work area. The public minimum
+    /// applies only where the work area has room for it.
+    pub(super) fn fit_dimension(target: f64, minimum: f64, work_area: f64) -> u32 {
+        target
+            .min(work_area * 0.92)
+            .max(minimum.min(work_area))
+            .clamp(1.0, 16384.0)
+            .round() as u32
+    }
+
+    unsafe extern "C" fn present_toplevel_windows(_data: *mut c_void) -> c_int {
+        let list = gtk_window_list_toplevels();
+        let mut cursor = list;
+        while !cursor.is_null() {
+            let win = (*cursor).data;
+            if !win.is_null() {
+                gtk_window_present(win);
+            }
+            cursor = (*cursor).next;
+        }
+        if !list.is_null() {
+            g_list_free(list);
+        }
+        0 // G_SOURCE_REMOVE
+    }
+
+    /// Ask the compositor to activate and raise the viewer window after map (#303).
+    pub(super) fn schedule_present() {
+        unsafe {
+            g_timeout_add(120, present_toplevel_windows, std::ptr::null_mut());
+        }
+    }
+}
+
 fn run_viewer(options: ViewerOptions) -> Result<(), String> {
-    let window = WebviewWindowOptions::new(&options.title, options.width, options.height)
-        .map_err(|error| error.to_string())?;
     let bootstrap = WebviewPageBootstrap::new(&bootstrap_source(
         options.inject_test_runtime,
         cfg!(target_os = "windows"),
@@ -430,7 +676,23 @@ fn run_viewer(options: ViewerOptions) -> Result<(), String> {
         .enable_all()
         .build()
         .map_err(|error| error.to_string())?;
+    #[cfg(target_os = "linux")]
+    linux_window::set_program_app_id();
+
     let host = ExternalWebviewHost::new(runtime.handle()).map_err(|error| error.to_string())?;
+
+    #[cfg(target_os = "linux")]
+    let (resolved_w, resolved_h) = {
+        linux_window::install_default_icon();
+        linux_window::schedule_present();
+        linux_window::resolve_window_dimensions(options.width, options.height)
+    };
+    #[cfg(not(target_os = "linux"))]
+    let (resolved_w, resolved_h) = (options.width, options.height);
+
+    let window = WebviewWindowOptions::new(&options.title, resolved_w, resolved_h)
+        .map_err(|error| error.to_string())?;
+
     let client = host.client();
     let worker = std::thread::Builder::new()
         .name("fastled-viewer-lifecycle".into())
@@ -482,15 +744,36 @@ mod tests {
         assert!(test.starts_with(TEST_CAPABILITY_SCRIPT));
         assert_eq!(
             test,
-            format!("{TEST_CAPABILITY_SCRIPT}{LOG_FORWARD_SCRIPT}{TEST_RUNTIME_SCRIPT}")
+            format!("{TEST_CAPABILITY_SCRIPT}{LOG_FORWARD_SCRIPT}{EXTERNAL_LINK_SCRIPT}{TEST_RUNTIME_SCRIPT}")
         );
-        assert_eq!(bootstrap_source(false, false), LOG_FORWARD_SCRIPT);
+        assert_eq!(
+            bootstrap_source(false, false),
+            format!("{LOG_FORWARD_SCRIPT}{EXTERNAL_LINK_SCRIPT}")
+        );
         let windows = bootstrap_source(true, true);
         assert_eq!(windows, format!("{test}{WINDOWS_ZOOM_SCRIPT}"));
         assert!(WINDOWS_ZOOM_SCRIPT.contains("kernalWindow.initialScaleFactor"));
         assert!(WINDOWS_ZOOM_SCRIPT.contains("0.92 / scale"));
         assert!(!WINDOWS_ZOOM_SCRIPT.contains("devicePixelRatio"));
+        assert!(EXTERNAL_LINK_SCRIPT.contains("/open-external"));
         assert!(WebviewPageBootstrap::new(&windows).is_ok());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn window_dimensions_stay_inside_the_work_area() {
+        use linux_window::fit_dimension;
+        // Roomy work area: the request wins.
+        assert_eq!(fit_dimension(1280.0, 320.0, 1920.0), 1280);
+        // Smaller work area: 92% of it.
+        assert_eq!(fit_dimension(1280.0, 320.0, 600.0), 552);
+        assert_eq!(fit_dimension(860.0, 240.0, 400.0), 368);
+        // The minimum yields to a work area that is smaller still.
+        assert_eq!(fit_dimension(1280.0, 320.0, 330.0), 320);
+        assert_eq!(fit_dimension(1280.0, 320.0, 300.0), 300);
+        // Unknown work area: only the public limits apply.
+        assert_eq!(fit_dimension(100.0, 320.0, f64::INFINITY), 320);
+        assert_eq!(fit_dimension(99999.0, 320.0, f64::INFINITY), 16384);
     }
 
     #[test]

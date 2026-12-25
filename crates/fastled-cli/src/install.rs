@@ -938,10 +938,21 @@ pub(crate) fn resolve_managed_node(fastled_dir: Option<&Path>) -> Result<PathBuf
 /// its Meson helpers and Emscripten. This is intentionally project-local and
 /// never modifies the user's global Python, Node, or shell PATH.
 pub(crate) fn ensure_fastled_uv_environment(fastled_dir: &Path) -> Result<()> {
-    if fastled_venv_executable(fastled_dir, "python").is_some()
-        && fastled_venv_executable(fastled_dir, "node").is_some()
-    {
-        return Ok(());
+    // Reuse any already-provisioned FastLED uv environment in the selected
+    // checkout or shared cache roots so outside-repo builds do not install a
+    // second 130-package `.venv` when mirroring `fastled-master` into `fl/repo`
+    // (#305).
+    let mut candidate_roots = vec![fastled_dir.to_path_buf()];
+    if let Ok(root) = fastled_root() {
+        candidate_roots.push(root.join("cache").join("fl").join("repo"));
+        candidate_roots.push(root.join("cache").join("fastled-master"));
+    }
+    for root in &candidate_roots {
+        if fastled_venv_executable(root, "python").is_some()
+            && fastled_venv_executable(root, "node").is_some()
+        {
+            return Ok(());
+        }
     }
     if !fastled_dir.join("pyproject.toml").is_file() {
         // Older pinned FastLED releases predate the uv project. They can still

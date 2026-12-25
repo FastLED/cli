@@ -669,6 +669,168 @@ fn direct_clang_cflags(
     Ok(flags)
 }
 
+/// Build tools running now, so that a shutdown can stop them.
+#[derive(Default)]
+struct BuildTools {
+    state: std::sync::Mutex<BuildToolsState>,
+}
+
+#[derive(Default)]
+struct BuildToolsState {
+    /// Direct children, listed until just before they are reaped.
+    running: Vec<u32>,
+    /// Set by the first stop request. No tool starts after that.
+    stopping: bool,
+    /// Processes already asked to stop, by ID and name. A compiler outlives
+    /// the link to its build tool when the tool ends first.
+    #[cfg(unix)]
+    asked: Vec<(u32, String)>,
+}
+
+static BUILD_TOOLS: BuildTools = BuildTools {
+    state: std::sync::Mutex::new(BuildToolsState {
+        running: Vec::new(),
+        stopping: false,
+        #[cfg(unix)]
+        asked: Vec::new(),
+    }),
+};
+
+/// Lists a build tool in [`BuildTools`]. Drop it before waiting for the child:
+/// once reaped, the process ID may belong to something else.
+struct RunningTool<'a> {
+    tools: &'a BuildTools,
+    pid: u32,
+}
+
+impl Drop for RunningTool<'_> {
+    fn drop(&mut self) {
+        let mut state = self.tools.lock();
+        state.running.retain(|pid| *pid != self.pid);
+    }
+}
+
+impl BuildTools {
+    fn lock(&self) -> std::sync::MutexGuard<'_, BuildToolsState> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Start a tool. Holding the lock means a stop request sees every tool that
+    /// started, and none starts after it.
+    fn spawn(
+        &self,
+        command: &mut Command,
+    ) -> std::io::Result<(std::process::Child, RunningTool<'_>)> {
+        let mut state = self.lock();
+        if state.stopping {
+            return Err(std::io::Error::other("the build is being stopped"));
+        }
+        let child = command.spawn()?;
+        let pid = child.id();
+        state.running.push(pid);
+        Ok((child, RunningTool { tools: self, pid }))
+    }
+
+    /// Stop the tools and everything they started, such as the compilers under
+    /// Ninja. They stay in our process group so that Ctrl+C still reaches them,
+    /// which is why the process tree is walked instead of signalling a group.
+    #[cfg(unix)]
+    fn stop(&self, signal: crate::viewer::StopSignal) {
+        let mut state = self.lock();
+        state.stopping = true;
+        if state.running.is_empty() && state.asked.is_empty() {
+            return;
+        }
+        let processes = list_processes();
+        let mut targets = state.running.clone();
+        targets.extend(
+            processes
+                .iter()
+                .filter(|process| {
+                    let same =
+                        |(pid, name): &(u32, String)| *pid == process.pid && *name == process.name;
+                    state.asked.iter().any(same)
+                })
+                .map(|process| process.pid),
+        );
+        let mut next = 0;
+        while next < targets.len() {
+            let parent = targets[next];
+            next += 1;
+            for process in &processes {
+                if process.parent == parent && !targets.contains(&process.pid) {
+                    targets.push(process.pid);
+                }
+            }
+        }
+        state.asked = processes
+            .into_iter()
+            .filter(|process| targets.contains(&process.pid))
+            .map(|process| (process.pid, process.name))
+            .collect();
+        for pid in targets {
+            crate::viewer::stop_child(pid, false, signal);
+        }
+    }
+}
+
+#[cfg(unix)]
+struct ListedProcess {
+    pid: u32,
+    parent: u32,
+    name: String,
+}
+
+/// Every process on this host. `ps` comes first because the kernel facade also
+/// collects threads and usage figures, which takes over a second on a busy
+/// host, and a shutdown has two.
+#[cfg(unix)]
+fn list_processes() -> Vec<ListedProcess> {
+    let listed = Command::new("ps")
+        .args(["-A", "-o", "pid=,ppid=,comm="])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()
+        .filter(|output| output.status.success())
+        .map(|output| parse_process_list(&String::from_utf8_lossy(&output.stdout)))
+        .unwrap_or_default();
+    if !listed.is_empty() {
+        return listed;
+    }
+    kernal_api::platform::host_processes::snapshot()
+        .iter()
+        .map(|process| ListedProcess {
+            pid: process.pid(),
+            parent: process.parent_pid().unwrap_or(0),
+            name: process.name().to_string(),
+        })
+        .collect()
+}
+
+#[cfg(unix)]
+fn parse_process_list(text: &str) -> Vec<ListedProcess> {
+    text.lines()
+        .filter_map(|line| {
+            let (pid, rest) = line.trim().split_once(char::is_whitespace)?;
+            let (parent, name) = rest.trim_start().split_once(char::is_whitespace)?;
+            Some(ListedProcess {
+                pid: pid.parse().ok()?,
+                parent: parent.parse().ok()?,
+                name: name.trim().to_string(),
+            })
+        })
+        .collect()
+}
+
+/// Stop the running build, and start no further build tools.
+#[cfg(unix)]
+pub(crate) fn stop_build_tools(signal: crate::viewer::StopSignal) {
+    BUILD_TOOLS.stop(signal);
+}
+
 fn spawn_line_reader<R: std::io::Read + Send + 'static>(
     reader: R,
     stream: &'static str,
@@ -700,9 +862,26 @@ fn spawn_line_reader<R: std::io::Read + Send + 'static>(
 /// Run a build tool with piped stdout/stderr, forwarding each output line to
 /// `log` as it arrives so callers can mirror it to the terminal and the
 /// browser SSE stream in real time (#153).
-fn run_status(mut command: Command, label: &str, log: LogSink) -> Result<()> {
+enum DirectCompileOutcome {
+    Succeeded,
+    /// `clang++` ran and reported a C++ compilation failure (e.g. user syntax
+    /// error). Do NOT re-run the same broken sketch through `em++` (#305).
+    CompileFailed(crate::error_compat::Error),
+    /// Direct clang could not be launched or `em++ --cflags` was unavailable;
+    /// fall back to `em++`.
+    Unavailable(String),
+}
+
+fn run_direct_clang_compile(
+    mut command: Command,
+    label: &str,
+    log: LogSink,
+) -> DirectCompileOutcome {
     command.stdout(Stdio::piped()).stderr(Stdio::piped());
-    let mut child = command.spawn().with_context(|| format!("launch {label}"))?;
+    let (mut child, running) = match BUILD_TOOLS.spawn(&mut command) {
+        Ok(started) => started,
+        Err(err) => return DirectCompileOutcome::Unavailable(format!("launch {label}: {err}")),
+    };
     let (tx, rx) = std::sync::mpsc::channel();
     let mut readers = Vec::new();
     if let Some(stdout) = child.stdout.take() {
@@ -718,6 +897,37 @@ fn run_status(mut command: Command, label: &str, log: LogSink) -> Result<()> {
     for reader in readers {
         let _ = reader.join();
     }
+    drop(running);
+    match child.wait() {
+        Ok(status) if status.success() => DirectCompileOutcome::Succeeded,
+        Ok(status) => DirectCompileOutcome::CompileFailed(crate::error_compat::error!(
+            "{label} failed with {status}"
+        )),
+        Err(err) => DirectCompileOutcome::Unavailable(format!("wait for {label}: {err}")),
+    }
+}
+
+fn run_status(mut command: Command, label: &str, log: LogSink) -> Result<()> {
+    command.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let (mut child, running) = BUILD_TOOLS
+        .spawn(&mut command)
+        .with_context(|| format!("launch {label}"))?;
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut readers = Vec::new();
+    if let Some(stdout) = child.stdout.take() {
+        readers.push(spawn_line_reader(stdout, "stdout", tx.clone()));
+    }
+    if let Some(stderr) = child.stderr.take() {
+        readers.push(spawn_line_reader(stderr, "stderr", tx.clone()));
+    }
+    drop(tx);
+    for (line, stream) in rx {
+        log(&line, stream);
+    }
+    for reader in readers {
+        let _ = reader.join();
+    }
+    drop(running);
     let status = child.wait().with_context(|| format!("wait for {label}"))?;
     if !status.success() {
         bail!("{label} failed with {status}");
@@ -1745,33 +1955,39 @@ fn compile_sketch(
         &format!("[WASM] Compiling sketch: {}", wrapper.display()),
         "stdout",
     );
-    let direct_result = if let Some(backend_flags) = direct_backend_flags {
+    let direct_outcome = if let Some(backend_flags) = direct_backend_flags {
         let mut command = command_with_env(&tools.clangpp, tools);
         command
             .current_dir(fastled_dir)
             .args(backend_flags)
             .args(direct_clang_compile_args(&args));
-        run_status(command, "clang++ sketch compile", log)
+        run_direct_clang_compile(command, "clang++ sketch compile", log)
     } else {
-        Err(crate::error_compat::error!(
-            "{}",
-            direct_cflags_error.unwrap_or_else(|| "em++ --cflags unavailable".to_string())
-        ))
+        DirectCompileOutcome::Unavailable(
+            direct_cflags_error.unwrap_or_else(|| "em++ --cflags unavailable".to_string()),
+        )
     };
-    if let Err(direct_error) = direct_result {
-        log(
-            &format!(
-                "[WASM] Direct clang compile unavailable ({direct_error:#}); falling back to em++"
-            ),
-            "stderr",
-        );
-        fs::remove_file(&staging_object).ok();
-        let mut command = command_with_env(&tools.python, tools);
-        command
-            .current_dir(fastled_dir)
-            .arg(&tools.empp)
-            .args(&args);
-        run_status(command, "em++ sketch compile fallback", log)?;
+    match direct_outcome {
+        DirectCompileOutcome::Succeeded => {}
+        DirectCompileOutcome::CompileFailed(compile_error) => {
+            fs::remove_file(&staging_object).ok();
+            return Err(compile_error);
+        }
+        DirectCompileOutcome::Unavailable(reason) => {
+            log(
+                &format!(
+                    "[WASM] Direct clang compile unavailable ({reason}); falling back to em++"
+                ),
+                "stderr",
+            );
+            fs::remove_file(&staging_object).ok();
+            let mut command = command_with_env(&tools.python, tools);
+            command
+                .current_dir(fastled_dir)
+                .arg(&tools.empp)
+                .args(&args);
+            run_status(command, "em++ sketch compile fallback", log)?;
+        }
     }
     dynamic_cache::write_metadata(staging.path(), &object_fingerprint, &["sketch.o"])?;
     dynamic_cache::publish_staging(staging, &object_entry)?;
@@ -2735,6 +2951,57 @@ mod tests {
         };
         let result = run_status(shell_command(script), "test command", &log);
         (result, lines.into_inner())
+    }
+
+    /// Meson runs Ninja, which runs the compilers: all of them have to stop.
+    #[cfg(unix)]
+    #[test]
+    fn stopping_a_build_tool_stops_what_it_started() {
+        let tools = BuildTools::default();
+        // The inner shell ignores SIGTERM, so it outlives the tool above it.
+        let mut command =
+            shell_command("sh -c 'trap \"\" TERM; echo $$; while :; do sleep 0.1; done' & wait");
+        let (mut child, running) = tools.spawn(command.stdout(Stdio::piped())).unwrap();
+        let mut line = String::new();
+        std::io::BufReader::new(child.stdout.take().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        let inner: u32 = line.trim().parse().unwrap();
+        let is_running = || {
+            list_processes()
+                .iter()
+                .any(|process| process.pid == inner && !process.name.contains("defunct"))
+        };
+        assert!(is_running());
+
+        tools.stop(crate::viewer::StopSignal::Ask);
+        drop(running);
+        assert!(!child.wait().unwrap().success());
+        assert!(is_running());
+
+        tools.stop(crate::viewer::StopSignal::Force);
+        let started = std::time::Instant::now();
+        while is_running() {
+            assert!(started.elapsed() < std::time::Duration::from_secs(10));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn process_list_is_read_from_ps() {
+        let text = "    1     0 init\n 4242  4100 Web Content\nnot a process\n";
+        let listed = parse_process_list(text);
+        assert_eq!(listed.len(), 2);
+        assert_eq!((listed[1].pid, listed[1].parent), (4242, 4100));
+        assert_eq!(listed[1].name, "Web Content");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn no_build_tool_starts_once_stopping() {
+        let tools = BuildTools::default();
+        tools.stop(crate::viewer::StopSignal::Ask);
+        assert!(tools.spawn(&mut shell_command("exit 0")).is_err());
     }
 
     #[test]

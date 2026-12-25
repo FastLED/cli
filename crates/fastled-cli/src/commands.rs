@@ -6,7 +6,136 @@ use std::future::{poll_fn, Future};
 use std::io::Write;
 use std::path::PathBuf;
 use std::process::ExitCode;
+#[cfg(unix)]
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
+
+#[cfg(unix)]
+static SIGTERM_RECEIVED: AtomicBool = AtomicBool::new(false);
+
+#[cfg(unix)]
+extern "C" fn handle_sigterm(_sig: std::ffi::c_int) {
+    SIGTERM_RECEIVED.store(true, Ordering::Release);
+}
+
+#[cfg(unix)]
+fn install_sigterm_handler() {
+    extern "C" {
+        fn signal(sig: std::ffi::c_int, handler: extern "C" fn(std::ffi::c_int)) -> usize;
+    }
+    const SIGTERM: std::ffi::c_int = 15;
+    SIGTERM_RECEIVED.store(false, Ordering::Release);
+    unsafe {
+        signal(SIGTERM, handle_sigterm);
+    }
+}
+
+#[cfg(not(unix))]
+fn install_sigterm_handler() {}
+
+/// Serve until Ctrl+C, SIGTERM, or, when there is one, the viewer window closing.
+async fn wait_for_shutdown<E>(
+    interrupt: impl Future<Output = Result<(), E>>,
+    mut viewer: Option<&mut viewer::ViewerProcess>,
+) -> ExitCode {
+    let mut interrupt = std::pin::pin!(interrupt);
+    loop {
+        if sigterm_received() {
+            println!("\nReceived SIGTERM; shutting down.");
+            return ExitCode::from(143);
+        }
+        if async_engine::timeout(std::time::Duration::from_millis(150), &mut interrupt)
+            .await
+            .is_ok()
+        {
+            println!("\nShutting down...");
+            return ExitCode::SUCCESS;
+        }
+        if viewer
+            .as_deref_mut()
+            .is_some_and(|viewer| !viewer.is_alive())
+        {
+            println!("\nViewer window closed; shutting down.");
+            return ExitCode::SUCCESS;
+        }
+    }
+}
+
+/// Run a build, which blocks, without letting it hold up a shutdown (#304).
+///
+/// After SIGTERM, `stop_build` is called until the build returns. If that takes
+/// longer than `grace`, for example because a compiler ignores the request,
+/// `give_up` runs.
+#[cfg(unix)]
+fn build_until_sigterm<T>(
+    grace: std::time::Duration,
+    build: impl FnOnce() -> T,
+    stop_build: impl Fn() + Send,
+    give_up: impl FnOnce() + Send,
+) -> T {
+    const POLL: std::time::Duration = std::time::Duration::from_millis(50);
+    std::thread::scope(|scope| {
+        // Dropped when the build returns or panics, which ends the watcher.
+        let (_running, finished) = std::sync::mpsc::channel::<()>();
+        scope.spawn(move || {
+            let mut stopping_since = None;
+            while finished.recv_timeout(POLL) == Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
+                if !sigterm_received() {
+                    continue;
+                }
+                stop_build();
+                if stopping_since.get_or_insert_with(Instant::now).elapsed() >= grace {
+                    give_up();
+                    return;
+                }
+            }
+        });
+        build()
+    })
+}
+
+/// [`run_native_compile_streaming`], stopped promptly by SIGTERM.
+fn compile_for_viewer(
+    cli: &Cli,
+    sketch_dir: &std::path::Path,
+    force_clean: bool,
+    tx: &async_engine::BroadcastSender<String>,
+    debug_symbols: &server::DebugSymbolHandle,
+    viewer: &viewer::ViewerProcess,
+) -> bool {
+    let build = || run_native_compile_streaming(cli, sketch_dir, force_clean, tx, debug_symbols);
+    #[cfg(unix)]
+    {
+        let viewer_pid = viewer.pid();
+        build_until_sigterm(
+            std::time::Duration::from_millis(1500),
+            build,
+            || crate::wasm_build::stop_build_tools(viewer::StopSignal::Ask),
+            move || {
+                println!("\nReceived SIGTERM; shutting down.");
+                crate::wasm_build::stop_build_tools(viewer::StopSignal::Force);
+                viewer::stop_child(viewer_pid, true, viewer::StopSignal::Ask);
+                std::process::exit(143);
+            },
+        )
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = viewer;
+        build()
+    }
+}
+
+fn sigterm_received() -> bool {
+    #[cfg(unix)]
+    {
+        SIGTERM_RECEIVED.load(Ordering::Acquire)
+    }
+    #[cfg(not(unix))]
+    {
+        false
+    }
+}
 use std::task::Poll;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -106,7 +235,12 @@ pub(crate) fn compile_and_serve(dir: &str, cli: &Cli) -> ExitCode {
         let url = format!("http://{addr}");
         println!("Serving at {url}");
 
-        let mut viewer = match viewer::launch_tauri_viewer(&url) {
+        install_sigterm_handler();
+        let mut viewer = match viewer::launch_tauri_viewer_sized(
+            &url,
+            cli.viewer_width,
+            cli.viewer_height,
+        ) {
             Ok(process) => process,
             Err(e) => {
                 eprintln!("fastled: Tauri viewer failed: {e:#}");
@@ -125,7 +259,11 @@ pub(crate) fn compile_and_serve(dir: &str, cli: &Cli) -> ExitCode {
         announce_link_mode(cli, Some(&tx), false);
 
         let success =
-            run_native_compile_streaming(cli, &sketch_dir, cli.purge, &tx, &debug_symbols);
+            compile_for_viewer(cli, &sketch_dir, cli.purge, &tx, &debug_symbols, &viewer);
+        if sigterm_received() {
+            println!("\nReceived SIGTERM; shutting down.");
+            return ExitCode::from(143);
+        }
         report_build_outcome(&output_dir, &tx, success, !cli.no_app);
 
         // --- Watch mode ---------------------------------------------------------
@@ -138,8 +276,7 @@ pub(crate) fn compile_and_serve(dir: &str, cli: &Cli) -> ExitCode {
             Ok(w) => w,
             Err(e) => {
                 eprintln!("fastled: file watcher failed: {e}");
-                rt.wait_for_interrupt().await.ok();
-                return ExitCode::SUCCESS;
+                return wait_for_shutdown(rt.wait_for_interrupt(), Some(&mut viewer)).await;
             }
         };
         let rx = file_watcher.start();
@@ -159,8 +296,8 @@ pub(crate) fn compile_and_serve(dir: &str, cli: &Cli) -> ExitCode {
 
         loop {
             // Poll Ctrl+C first so its handler is registered before lazy key
-            // capture changes terminal modes. In-flight builds still finish
-            // before the next loop tick handles a pending interruption.
+            // capture changes terminal modes. An in-flight build still finishes
+            // before Ctrl+C is handled here; SIGTERM stops the build itself.
             let interrupted = {
                 let mut tick = std::pin::pin!(input_tick.tick());
                 poll_fn(|context| {
@@ -170,6 +307,11 @@ pub(crate) fn compile_and_serve(dir: &str, cli: &Cli) -> ExitCode {
                     tick.as_mut().poll(context).map(|()| None)
                 }).await
             };
+            if sigterm_received() {
+                println!("\nReceived SIGTERM; shutting down.");
+                watch_exit = ExitCode::from(143);
+                break;
+            }
             if let Some(interrupted) = interrupted {
                 watch_exit = match interrupted {
                     Ok(()) => ExitCode::from(130),
@@ -243,8 +385,10 @@ pub(crate) fn compile_and_serve(dir: &str, cli: &Cli) -> ExitCode {
                     r#"{"type":"status","status":"compiling","message":"Recompiling..."}"#,
                 );
 
+                // A shutdown during the build may exit without running destructors.
+                rebuild_keys.release();
                 let success =
-                    run_native_compile_streaming(cli, &sketch_dir, false, &tx, &debug_symbols);
+                    compile_for_viewer(cli, &sketch_dir, false, &tx, &debug_symbols, &viewer);
                 if report_build_outcome(&output_dir, &tx, success, !cli.no_app) {
                     println!("Recompilation successful!");
                 } else {
@@ -400,7 +544,16 @@ pub(crate) fn compile_and_test(dir: &str, cli: &Cli) -> ExitCode {
         }
 
         let url = format!("http://{addr}/#fastled-test-token={test_token}");
-        let mut viewer = match viewer::launch_tauri_test_viewer(&url) {
+        install_sigterm_handler();
+        if sigterm_received() {
+            eprintln!("fastled: production test interrupted");
+            return test_exit(TestOutcome::Interrupted);
+        }
+        let mut viewer = match viewer::launch_tauri_test_viewer(
+            &url,
+            cli.viewer_width,
+            cli.viewer_height,
+        ) {
             Ok(process) => process,
             Err(error) => {
                 eprintln!("fastled: Tauri test viewer failed: {error:#}");
@@ -455,6 +608,10 @@ pub(crate) fn compile_and_test(dir: &str, cli: &Cli) -> ExitCode {
                     return test_exit(TestOutcome::Interrupted);
                 }
                 TestWake::Liveness => {
+                    if sigterm_received() {
+                        eprintln!("fastled: production test interrupted");
+                        return test_exit(TestOutcome::Interrupted);
+                    }
                     if !viewer.is_alive() {
                         eprintln!("fastled: test viewer exited before completing");
                         return test_exit(TestOutcome::Failure);
@@ -581,7 +738,11 @@ fn test_compile_command(
     command
         .arg(sketch_dir)
         .arg("--just-compile")
-        .arg("--no-interactive");
+        .arg("--no-interactive")
+        // It opens no viewer, so a bad size must not fail it: this process has
+        // already resolved the size, and a flag may have overridden these.
+        .env_remove("FASTLED_VIEWER_WIDTH")
+        .env_remove("FASTLED_VIEWER_HEIGHT");
     if cli.debug {
         command.arg("--debug");
     } else if cli.release {
@@ -819,7 +980,12 @@ pub(crate) fn run_native_just_compile(cli: &Cli, dir: &str) -> ExitCode {
 ///
 /// This replaces the Flask-based `--serve-dir` implementation with a native
 /// Rust server, eliminating the Python/Flask dependency for this code path.
-pub(crate) fn serve_directory(dir: &str, launch_viewer: bool) -> ExitCode {
+pub(crate) fn serve_directory(
+    dir: &str,
+    launch_viewer: bool,
+    viewer_width: Option<u32>,
+    viewer_height: Option<u32>,
+) -> ExitCode {
     let path = PathBuf::from(dir);
     if !path.is_dir() {
         eprintln!("fastled: --serve-dir path does not exist: {dir}");
@@ -861,8 +1027,9 @@ pub(crate) fn serve_directory(dir: &str, launch_viewer: bool) -> ExitCode {
         println!("Serving {dir} at {url}");
         println!("Press Ctrl+C to stop...");
 
-        let viewer = if launch_viewer {
-            match viewer::launch_tauri_viewer(&url) {
+        install_sigterm_handler();
+        let mut viewer = if launch_viewer {
+            match viewer::launch_tauri_viewer_sized(&url, viewer_width, viewer_height) {
                 Ok(process) => Some(process),
                 Err(e) => {
                     eprintln!("fastled: Tauri viewer failed: {e:#}");
@@ -873,32 +1040,7 @@ pub(crate) fn serve_directory(dir: &str, launch_viewer: bool) -> ExitCode {
             None
         };
 
-        match viewer {
-            Some(mut viewer) => {
-                // Exit on Ctrl+C or when the viewer window is closed.
-                let ctrl_c = rt.wait_for_interrupt();
-                let mut ctrl_c = std::pin::pin!(ctrl_c);
-                loop {
-                    if async_engine::timeout(std::time::Duration::from_secs(1), &mut ctrl_c)
-                        .await
-                        .is_ok()
-                    {
-                        println!("\nShutting down...");
-                        break;
-                    }
-                    if !viewer.is_alive() {
-                        println!("\nViewer window closed; shutting down.");
-                        break;
-                    }
-                }
-            }
-            None => {
-                // Headless serve has no viewer to watch; run until Ctrl+C.
-                rt.wait_for_interrupt().await.ok();
-                println!("\nShutting down...");
-            }
-        }
-        ExitCode::SUCCESS
+        wait_for_shutdown(rt.wait_for_interrupt(), viewer.as_mut()).await
     })
 }
 
@@ -959,6 +1101,17 @@ pub(crate) fn run_internal_dwarf_smoke(cli: &Cli) -> ExitCode {
 #[cfg(test)]
 mod capability_tests {
     #[test]
+    fn test_compilation_ignores_the_viewer_size_environment() {
+        let cli = crate::cli::primary_cli_from(["fastled", "sketch", "--test"]).unwrap();
+        let command = super::test_compile_command(&cli, std::path::Path::new("sketch")).unwrap();
+        for name in ["FASTLED_VIEWER_WIDTH", "FASTLED_VIEWER_HEIGHT"] {
+            assert!(command
+                .get_envs()
+                .any(|(key, value)| key == name && value.is_none()));
+        }
+    }
+
+    #[test]
     fn test_capability_preserves_32_byte_lowercase_hex_wire_format() {
         kernal_api::async_engine::RuntimeBuilder::current_thread()
             .enable_all()
@@ -971,5 +1124,140 @@ mod capability_tests {
                     .bytes()
                     .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)));
             });
+    }
+}
+
+#[cfg(all(test, unix))]
+mod shutdown_tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    /// The received flag is process-wide, so these tests take turns.
+    static SIGTERM_FLAG: Mutex<()> = Mutex::new(());
+
+    /// Runs `build` after a SIGTERM; returns how often it was asked to stop,
+    /// and whether the watcher gave up on it.
+    fn stops_after_sigterm(
+        grace: std::time::Duration,
+        build: impl FnOnce(&AtomicBool),
+    ) -> (usize, bool) {
+        let _turn = SIGTERM_FLAG
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let asked = std::sync::atomic::AtomicUsize::new(0);
+        let released = AtomicBool::new(false);
+        let gave_up = AtomicBool::new(false);
+        handle_sigterm(15);
+        build_until_sigterm(
+            grace,
+            || build(&released),
+            || {
+                asked.fetch_add(1, Ordering::AcqRel);
+                released.store(true, Ordering::Release);
+            },
+            || gave_up.store(true, Ordering::Release),
+        );
+        SIGTERM_RECEIVED.store(false, Ordering::Release);
+        (
+            asked.load(Ordering::Acquire),
+            gave_up.load(Ordering::Acquire),
+        )
+    }
+
+    fn wait_until(flag: impl Fn() -> bool, limit: std::time::Duration) {
+        let started = Instant::now();
+        while !flag() && started.elapsed() < limit {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn sigterm_stops_an_active_build() {
+        let started = Instant::now();
+        // Far more than the test needs, so that a stalled host cannot use it up.
+        let grace = std::time::Duration::from_secs(300);
+        let (asked, gave_up) = stops_after_sigterm(grace, |released| {
+            wait_until(
+                || released.load(Ordering::Acquire),
+                std::time::Duration::from_secs(30),
+            );
+        });
+        assert!(asked >= 1);
+        assert!(!gave_up);
+        assert!(started.elapsed() < std::time::Duration::from_secs(30));
+    }
+
+    #[test]
+    fn sigterm_gives_up_on_a_build_that_will_not_stop() {
+        let (asked, gave_up) = stops_after_sigterm(std::time::Duration::from_millis(200), |_| {
+            std::thread::sleep(std::time::Duration::from_secs(4))
+        });
+        assert!(asked > 1);
+        assert!(gave_up);
+    }
+
+    #[test]
+    fn a_build_without_sigterm_is_left_alone() {
+        let _turn = SIGTERM_FLAG
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let result = build_until_sigterm(
+            std::time::Duration::ZERO,
+            || {
+                std::thread::sleep(std::time::Duration::from_millis(200));
+                7
+            },
+            || panic!("the build was asked to stop"),
+            || panic!("the build was abandoned"),
+        );
+        assert_eq!(result, 7);
+    }
+
+    #[test]
+    fn a_build_tool_that_ignores_sigterm_is_forced_to_stop() {
+        use std::io::{BufRead, BufReader};
+        use std::os::unix::process::ExitStatusExt;
+
+        let mut child = std::process::Command::new("sh")
+            .args([
+                "-c",
+                "trap '' TERM; echo ready; while :; do sleep 0.1; done",
+            ])
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut ready = String::new();
+        BufReader::new(child.stdout.take().unwrap())
+            .read_line(&mut ready)
+            .unwrap();
+        viewer::stop_child(child.id(), false, viewer::StopSignal::Ask);
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        assert!(child.try_wait().unwrap().is_none());
+        viewer::stop_child(child.id(), false, viewer::StopSignal::Force);
+        assert_eq!(child.wait().unwrap().signal(), Some(9));
+    }
+
+    /// A wait that only watches Ctrl+C keeps the server and viewer alive after
+    /// SIGTERM (#306).
+    #[test]
+    fn sigterm_ends_the_wait_without_an_interrupt() {
+        let _turn = SIGTERM_FLAG
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let rt = async_engine::RuntimeBuilder::multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.run(async {
+            handle_sigterm(15);
+            let never = std::future::pending::<Result<(), ()>>();
+            let exit = async_engine::timeout(
+                std::time::Duration::from_secs(10),
+                wait_for_shutdown(never, None),
+            )
+            .await;
+            SIGTERM_RECEIVED.store(false, Ordering::Release);
+            assert_eq!(exit.ok(), Some(ExitCode::from(143)));
+        });
     }
 }

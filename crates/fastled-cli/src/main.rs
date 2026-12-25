@@ -25,8 +25,8 @@ fn parse_internal_viewer_args() -> Option<Result<InternalViewerArgs, String>> {
     let mut parsed = InternalViewerArgs {
         url: url.to_string_lossy().into_owned(),
         title: "FastLED Viewer".to_string(),
-        width: 800,
-        height: 600,
+        width: 1280,
+        height: 860,
         inject_test_runtime: false,
     };
 
@@ -42,7 +42,12 @@ fn parse_internal_viewer_args() -> Option<Result<InternalViewerArgs, String>> {
             };
             let value = value.to_string_lossy();
             parsed.width = match value.parse::<u32>() {
-                Ok(width) => width,
+                Ok(width) if (320..=16384).contains(&width) => width,
+                Ok(_) => {
+                    return Some(Err(
+                        "--viewer-width must be between 320 and 16384".to_string()
+                    ))
+                }
                 Err(_) => return Some(Err("--viewer-width must be an integer".to_string())),
             };
         } else if arg == "--viewer-height" {
@@ -51,7 +56,12 @@ fn parse_internal_viewer_args() -> Option<Result<InternalViewerArgs, String>> {
             };
             let value = value.to_string_lossy();
             parsed.height = match value.parse::<u32>() {
-                Ok(height) => height,
+                Ok(height) if (240..=16384).contains(&height) => height,
+                Ok(_) => {
+                    return Some(Err(
+                        "--viewer-height must be between 240 and 16384".to_string()
+                    ))
+                }
                 Err(_) => return Some(Err("--viewer-height must be an integer".to_string())),
             };
         } else if arg == "--viewer-inject-test-runtime" {

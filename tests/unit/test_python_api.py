@@ -63,19 +63,76 @@ def test_managed_uv_preserves_virtualenv_scripts_directory(
     assert _rust_cli._managed_uv_executable() == venv_uv.absolute()
 
 
-def test_rust_launcher_exports_absolute_packaged_frontend_dir() -> None:
+def test_rust_launcher_exports_absolute_packaged_frontend_dir(monkeypatch) -> None:
+    monkeypatch.delenv("FASTLED_FRONTEND_DIR", raising=False)
+    monkeypatch.delenv("FASTLED_UV_EXECUTABLE", raising=False)
     bundled_cli = Path("/tmp/fastled-wheel/bin/fastled")
     bundled_uv = Path("/tmp/fastled-wheel/bin/uv")
-    with (
-        patch.object(_rust_cli, "find_rust_fastled_cli", return_value=bundled_cli),
-        patch.object(_rust_cli, "_managed_uv_executable", return_value=bundled_uv),
-        patch.object(_rust_cli.subprocess, "run") as run,
-    ):
-        run.return_value = subprocess.CompletedProcess([], 0)
-        assert _rust_cli.invoke_rust_fastled_cli(["--version"]) == 0
+    if _rust_cli.os.name == "posix":
+        captured: dict[str, object] = {}
 
-    env = run.call_args.kwargs["env"]
+        def fake_execve(path: str, argv: list[str], env: dict[str, str]) -> None:
+            captured["path"] = path
+            captured["argv"] = argv
+            captured["env"] = env
+            raise SystemExit(0)
+
+        with (
+            patch.object(_rust_cli, "find_rust_fastled_cli", return_value=bundled_cli),
+            patch.object(_rust_cli, "_managed_uv_executable", return_value=bundled_uv),
+            patch.object(_rust_cli.os, "execve", side_effect=fake_execve),
+            pytest.raises(SystemExit),
+        ):
+            _rust_cli.invoke_rust_fastled_cli(["--version"])
+
+        assert captured["path"] == str(bundled_cli)
+        assert captured["argv"] == [str(bundled_cli), "--version"]
+        env = captured["env"]
+        assert isinstance(env, dict)
+    else:
+        with (
+            patch.object(_rust_cli, "find_rust_fastled_cli", return_value=bundled_cli),
+            patch.object(_rust_cli, "_managed_uv_executable", return_value=bundled_uv),
+            patch.object(_rust_cli.subprocess, "run") as run,
+        ):
+            run.return_value = subprocess.CompletedProcess([], 0)
+            assert _rust_cli.invoke_rust_fastled_cli(["--version"]) == 0
+        env = run.call_args.kwargs["env"]
+
     frontend = Path(env["FASTLED_FRONTEND_DIR"])
     assert frontend.is_absolute()
     assert frontend == Path(_rust_cli.__file__).resolve().parent / "frontend"
     assert env["FASTLED_UV_EXECUTABLE"] == str(bundled_uv)
+
+
+def test_rust_launcher_preserves_explicit_frontend_dir_override(
+    tmp_path: Path, monkeypatch
+) -> None:
+    custom_frontend = tmp_path / "custom-frontend"
+    monkeypatch.setenv("FASTLED_FRONTEND_DIR", str(custom_frontend))
+    bundled_cli = Path("/tmp/fastled-wheel/bin/fastled")
+    if _rust_cli.os.name == "posix":
+        captured: dict[str, object] = {}
+
+        def fake_execve(_path: str, _argv: list[str], env: dict[str, str]) -> None:
+            captured["env"] = env
+            raise SystemExit(0)
+
+        with (
+            patch.object(_rust_cli, "find_rust_fastled_cli", return_value=bundled_cli),
+            patch.object(_rust_cli.os, "execve", side_effect=fake_execve),
+            pytest.raises(SystemExit),
+        ):
+            _rust_cli.invoke_rust_fastled_cli(["--version"])
+        env = captured["env"]
+        assert isinstance(env, dict)
+    else:
+        with (
+            patch.object(_rust_cli, "find_rust_fastled_cli", return_value=bundled_cli),
+            patch.object(_rust_cli.subprocess, "run") as run,
+        ):
+            run.return_value = subprocess.CompletedProcess([], 0)
+            assert _rust_cli.invoke_rust_fastled_cli(["--version"]) == 0
+        env = run.call_args.kwargs["env"]
+
+    assert env["FASTLED_FRONTEND_DIR"] == str(custom_frontend)

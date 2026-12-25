@@ -98,10 +98,15 @@ def invoke_rust_fastled_cli(argv: list[str] | None = None) -> int:
     # A wheel's Rust binary must never depend on the build machine's
     # CARGO_MANIFEST_DIR. Keep this absolute so the binary can be launched
     # from any working directory after installation.
-    env["FASTLED_FRONTEND_DIR"] = str(_packaged_frontend_dir())
+    env.setdefault("FASTLED_FRONTEND_DIR", str(_packaged_frontend_dir()))
 
     cli = find_rust_fastled_cli()
     if cli is not None:
+        if os.name == "posix":
+            # Replace the Python shim process so SIGTERM/SIGINT hits the native
+            # Rust CLI directly and tears down the viewer + WebKit2GTK tree
+            # cleanly with zero orphaned processes (#304).
+            os.execve(str(cli), [str(cli), *args], env)
         return subprocess.run([str(cli), *args], check=False, env=env).returncode
 
     workspace_root = _find_workspace_root()
