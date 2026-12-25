@@ -46,9 +46,10 @@ jobs:
       - name: Select pool or hosted
         id: select
         continue-on-error: true
-        uses: forge-ci/ci.yml/actions/pool-select@f8fc3b6771d6fb9ca5444d86e7a88ef04a3057b7
+        uses: forge-ci/ci.yml/actions/pool-select@ac7e6e6bf3c631a54578aad287584611188fd0be
         with:
           labels: ${{ vars.FORGE_POOL_LABELS }}
+          onboarded-labels: ${{ vars.FORGE_POOL_LABELS }}
           fallback: ubuntu-24.04
 
   verify:
@@ -80,7 +81,7 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ github.token }}
         run: >-
-          uvx --from git+https://github.com/forge-ci/ci.yml@f8fc3b6771d6fb9ca5444d86e7a88ef04a3057b7
+          uvx --from git+https://github.com/forge-ci/ci.yml@ac7e6e6bf3c631a54578aad287584611188fd0be
           ci-lint local-gate verify --repo . --trust --github-output
 
   call:
