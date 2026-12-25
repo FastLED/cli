@@ -10,7 +10,9 @@
 
 import { GraphicsManager2D } from '../../src/engine/graphics2d.ts';
 import { GraphicsManagerGfx } from '../../src/engine/graphicsGfx.ts';
+import { PixelProbe } from '../../src/engine/ledLayout.ts';
 import { findStripsMissingLayout } from '../../src/engine/screenmapSync.ts';
+import { estimateMilliamps } from '../../src/engine/telemetry.ts';
 import { buildFileManifest, jsAppendFileUint8, type EmscriptenFsModule } from '../../src/engine/vfsBridge.ts';
 import type {
   FrameDataWithMap,
@@ -50,6 +52,9 @@ interface CapturePngResult {
 
 const MAX_SCREENMAP_REFRESH_ATTEMPTS = 5;
 
+/** Keeps the latest frame for the pixel inspector, only while that is on. */
+const pixelProbe = new PixelProbe();
+
 const state: {
   initialized: boolean;
   running: boolean;
@@ -64,6 +69,14 @@ const state: {
   frameCount: number;
   loopCount: number;
   renderCount: number;
+  extractCount: number;
+  /** Time spent in each part of a frame since the last telemetry report. */
+  loopMs: number;
+  extractMs: number;
+  renderMs: number;
+  /** loop() ticks that were due and not run, since the sketch started. */
+  droppedFrames: number;
+  currentMilliamps: number;
   lastStatsAt: number;
   startTime: number;
   frameTimes: number[];
@@ -100,6 +113,12 @@ const state: {
   frameCount: 0,
   loopCount: 0,
   renderCount: 0,
+  extractCount: 0,
+  loopMs: 0,
+  extractMs: 0,
+  renderMs: 0,
+  droppedFrames: 0,
+  currentMilliamps: 0,
   lastStatsAt: performance.now(),
   startTime: performance.now(),
   frameTimes: [],
@@ -424,24 +443,46 @@ function maybeReportPerf(frameDurationMs: number): void {
   const renderFps = state.renderCount / seconds;
   const averageFrameTime =
     state.frameTimes.reduce((acc, v) => acc + v, 0) / Math.max(1, state.frameTimes.length);
+  const ticks = Math.max(1, state.loopCount);
+  // Frames that were extracted: every drawn one, here or on the main thread.
+  const drawn = Math.max(1, state.renderOnMainThread ? state.extractCount : state.renderCount);
+
+  const payload = {
+    fps: loopFps,
+    loopFps,
+    renderFps,
+    averageFrameTime,
+    frameCount: state.frameCount,
+    loopMs: state.loopMs / ticks,
+    extractMs: state.extractMs / drawn,
+    renderMs: state.renderOnMainThread ? null : state.renderMs / drawn,
+    droppedFrames: state.droppedFrames,
+    currentMilliamps: state.currentMilliamps,
+    // Wall-clock, so the main thread can tell how long the message waited for it.
+    sentAt: performance.timeOrigin + performance.now(),
+  };
 
   state.loopCount = 0;
   state.renderCount = 0;
+  state.extractCount = 0;
+  state.loopMs = 0;
+  state.extractMs = 0;
+  state.renderMs = 0;
   state.lastStatsAt = now;
 
-  self.postMessage({
-    type: 'performance_stats',
-    payload: {
-      fps: loopFps,
-      loopFps,
-      renderFps,
-      averageFrameTime,
-      frameCount: state.frameCount,
-    },
-  });
+  self.postMessage({ type: 'performance_stats', payload });
 }
 
-function stepFrame(now: number): void {
+/** Whether the frame being run is the one the next telemetry report follows. */
+function telemetryReportIsDue(): boolean {
+  return performance.now() - state.lastStatsAt >= 500;
+}
+
+/**
+ * Runs one loop() tick. With `render` false the tick's frame is not drawn:
+ * that is how a target rate above the display's refresh rate is reached.
+ */
+function stepFrame(now: number, render = true): void {
   const t0 = performance.now();
   state.frameCount += 1;
   state.loopCount += 1;
@@ -449,14 +490,28 @@ function stepFrame(now: number): void {
   try {
     flushAudioSamples();
     state.externLoop?.();
+    const loopDone = performance.now();
+    state.loopMs += loopDone - t0;
+    if (!render) {
+      return;
+    }
 
     const frameData = extractFrameData();
     if (frameData) {
       refreshScreenMapsIfIncomplete(frameData);
+      if (telemetryReportIsDue()) {
+        // Twice a second, and before the pixel buffers are handed away.
+        state.currentMilliamps = estimateMilliamps(frameData);
+      }
+      const extracted = performance.now();
+      state.extractMs += extracted - loopDone;
+      state.extractCount += 1;
       if (state.renderOnMainThread) {
         postFrameToMainThread(frameData);
       } else if (state.renderer) {
         state.renderer.updateCanvas(frameData);
+        state.renderMs += performance.now() - extracted;
+        pixelProbe.retain(frameData);
         state.renderCount += 1;
         if (state.pendingCaptures.length > 0) {
           const batch = state.pendingCaptures.splice(0, state.pendingCaptures.length);
@@ -487,22 +542,70 @@ function stepFrame(now: number): void {
   }
 }
 
+/** The refresh rate a display is assumed to have at least. */
+const DISPLAY_BASE_RATE = 60;
+
 function startLoop(): void {
-  const interval = 1000 / Math.max(1, state.frameRate);
   let lastTick = performance.now();
+  let pacedRate = state.frameRate;
 
   const tick = (now: number): void => {
     if (!state.running) {
       return;
     }
-    if (now - lastTick >= interval * 0.9) {
+    // Read every tick, so a new frame rate applies to a loop that is running.
+    const rate = state.frameRate;
+    if (rate !== pacedRate) {
+      // The time since the last tick was paced by the old rate; measured
+      // against the new interval it would look like a run of missed ticks.
+      pacedRate = rate;
+      lastTick = now;
+    }
+    if (rate <= 0) {
+      // Uncapped: one loop() per animation frame, whatever the display's rate.
       stepFrame(now);
       lastTick = now;
+    } else {
+      const interval = 1000 / rate;
+      // A rate above 60 needs more than one loop() per animation frame on a
+      // 60 Hz display; only the last of them is drawn. Rates up to 60 never
+      // run extra ticks to catch up after a stall.
+      const maxTicks = Math.ceil(rate / DISPLAY_BASE_RATE);
+      const due = Math.min(maxTicks, Math.floor((now - lastTick) / interval + 0.1));
+      if (due > 0) {
+        for (let i = 1; i < due; i += 1) {
+          stepFrame(now, false);
+        }
+        stepFrame(now);
+        // Keep the remainder, so the average rate is the target even when
+        // the display's rate is not a multiple of it (120 on a 144 Hz
+        // panel). After a stall the backlog is dropped, not replayed.
+        lastTick += due * interval;
+        const behind = now - lastTick;
+        if (behind > interval) {
+          // Ticks the target rate called for and the sketch could not keep
+          // up with. A gap of a second or more is a hidden tab, not a slow
+          // frame, and is not counted.
+          if (behind < 1000) {
+            state.droppedFrames += Math.floor(behind / interval);
+          }
+          lastTick = now;
+        }
+      }
     }
     state.rafId = requestAnimationFrame(tick);
   };
 
   state.rafId = requestAnimationFrame(tick);
+}
+
+/** A target frame rate from 1 to 240, or 0 for uncapped. Anything else is 60. */
+function normalizeFrameRate(raw: unknown): number {
+  const value = Number(raw ?? 60);
+  if (!Number.isFinite(value) || value < 0) {
+    return 60;
+  }
+  return value === 0 ? 0 : Math.max(1, Math.min(240, value));
 }
 
 function stopLoop(): void {
@@ -584,7 +687,7 @@ self.onmessage = async (event: MessageEvent<WorkerMessage>) => {
       case 'initialize': {
         state.canvas = (payload?.canvas as OffscreenCanvas | null) ?? null;
         state.renderOnMainThread = Boolean(payload?.renderOnMainThread) || !state.canvas;
-        state.frameRate = Number(payload?.frameRate ?? 60);
+        state.frameRate = normalizeFrameRate(payload?.frameRate);
         state.gfxMode = payload?.gfxMode === 'tile' ? 'tile' : 'bloom';
         state.autoBloom = payload?.autoBloom !== false;
         state.baseUrl = String(payload?.baseUrl ?? './');
@@ -654,8 +757,8 @@ self.onmessage = async (event: MessageEvent<WorkerMessage>) => {
 
       case 'stop': {
         stopLoop();
-        self.postMessage({ type: 'animation_stopped', payload: {} });
-        self.postMessage({ id, type: 'stop_response', payload: { success: true } });
+        self.postMessage({ type: 'animation_stopped', payload: { frameCount: state.frameCount } });
+        self.postMessage({ id, type: 'stop_response', payload: { success: true, frameCount: state.frameCount } });
         break;
       }
 
@@ -665,8 +768,29 @@ self.onmessage = async (event: MessageEvent<WorkerMessage>) => {
       }
 
       case 'update_frame_rate': {
-        state.frameRate = Math.max(1, Math.min(240, Number(payload?.frameRate ?? 60)));
-        self.postMessage({ id, type: 'update_frame_rate_response', payload: { success: true } });
+        state.frameRate = normalizeFrameRate(payload?.frameRate);
+        self.postMessage({
+          id,
+          type: 'update_frame_rate_response',
+          payload: { success: true, frameRate: state.frameRate },
+        });
+        break;
+      }
+
+      case 'step_frame': {
+        // One loop() tick and one render, for inspecting a paused sketch.
+        if (!state.setupCalled) {
+          throw new Error('Sketch has not started');
+        }
+        if (state.running) {
+          throw new Error('Pause the sketch before stepping a frame');
+        }
+        stepFrame(performance.now());
+        self.postMessage({
+          id,
+          type: 'step_frame_response',
+          payload: { success: true, frameCount: state.frameCount },
+        });
         break;
       }
 
@@ -752,11 +876,38 @@ self.onmessage = async (event: MessageEvent<WorkerMessage>) => {
         break;
       }
 
+      case 'get_led_layout': {
+        const layout = state.renderer?.getLedLayout?.() ?? null;
+        self.postMessage({ id, type: 'get_led_layout_response', payload: { layout } });
+        break;
+      }
+
+      case 'set_pixel_probe': {
+        pixelProbe.setEnabled(payload?.enabled === true);
+        if (pixelProbe.enabled && !state.running && state.setupCalled) {
+          // A paused sketch draws no new frame; read back the one on screen.
+          const current = extractFrameData();
+          if (current) {
+            pixelProbe.retain(current);
+          }
+        }
+        if (id) {
+          self.postMessage({ id, type: 'set_pixel_probe_response', payload: { enabled: pixelProbe.enabled } });
+        }
+        break;
+      }
+
+      case 'read_pixel': {
+        const rgb = pixelProbe.read(Number(payload?.stripId), Number(payload?.index));
+        self.postMessage({ id, type: 'read_pixel_response', payload: { rgb, frameCount: state.frameCount } });
+        break;
+      }
+
       case 'get_performance_stats': {
         self.postMessage({
           id,
           type: 'get_performance_stats_response',
-          payload: { frameCount: state.frameCount, running: state.running },
+          payload: { frameCount: state.frameCount, running: state.running, frameRate: state.frameRate },
         });
         break;
       }
