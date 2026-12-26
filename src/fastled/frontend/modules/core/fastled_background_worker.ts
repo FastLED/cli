@@ -78,6 +78,7 @@ const state: {
   droppedFrames: number;
   currentMilliamps: number;
   lastStatsAt: number;
+  lastEstimateAt: number;
   startTime: number;
   frameTimes: number[];
   rafId: number | null;
@@ -95,10 +96,6 @@ const state: {
   audioQueue: BufferedAudioPacket[];
   isCapturingFrames: boolean;
   captureInFlight: boolean;
-  pendingCaptures: Array<{
-    resolve: (result: CapturePngResult) => void;
-    reject: (err: Error) => void;
-  }>;
 } = {
   initialized: false,
   running: false,
@@ -120,6 +117,7 @@ const state: {
   droppedFrames: 0,
   currentMilliamps: 0,
   lastStatsAt: performance.now(),
+  lastEstimateAt: 0,
   startTime: performance.now(),
   frameTimes: [],
   rafId: null,
@@ -137,7 +135,6 @@ const state: {
   audioQueue: [],
   isCapturingFrames: false,
   captureInFlight: false,
-  pendingCaptures: [],
 };
 
 function workerLog(level: 'LOG' | 'WARN' | 'ERROR', module: string, message: string): void {
@@ -473,9 +470,18 @@ function maybeReportPerf(frameDurationMs: number): void {
   self.postMessage({ type: 'performance_stats', payload });
 }
 
-/** Whether the frame being run is the one the next telemetry report follows. */
-function telemetryReportIsDue(): boolean {
-  return performance.now() - state.lastStatsAt >= 500;
+/**
+ * Whether this frame's current draw should be estimated. It has its own
+ * clock: tied to the report's, a frame that starts before the report is due
+ * and ends after it would go out with the estimate of an earlier frame.
+ */
+function currentEstimateIsDue(): boolean {
+  const now = performance.now();
+  if (now - state.lastEstimateAt < 500) {
+    return false;
+  }
+  state.lastEstimateAt = now;
+  return true;
 }
 
 /**
@@ -499,7 +505,7 @@ function stepFrame(now: number, render = true): void {
     const frameData = extractFrameData();
     if (frameData) {
       refreshScreenMapsIfIncomplete(frameData);
-      if (telemetryReportIsDue()) {
+      if (currentEstimateIsDue()) {
         // Twice a second, and before the pixel buffers are handed away.
         state.currentMilliamps = estimateMilliamps(frameData);
       }
@@ -513,18 +519,6 @@ function stepFrame(now: number, render = true): void {
         state.renderMs += performance.now() - extracted;
         pixelProbe.retain(frameData);
         state.renderCount += 1;
-        if (state.pendingCaptures.length > 0) {
-          const batch = state.pendingCaptures.splice(0, state.pendingCaptures.length);
-          void captureCanvasPngNow()
-            .then((res) => {
-              // Each reply transfers its bytes, which detaches them for the others.
-              for (const req of batch) req.resolve({ ...res, bytes: res.bytes.slice(0) });
-            })
-            .catch((err: unknown) => {
-              const e = err instanceof Error ? err : new Error(String(err));
-              for (const req of batch) req.reject(e);
-            });
-        }
         if (state.isCapturingFrames) {
           void captureAndTransferBitmap();
         }
@@ -580,13 +574,14 @@ function startLoop(): void {
         // Keep the remainder, so the average rate is the target even when
         // the display's rate is not a multiple of it (120 on a 144 Hz
         // panel). After a stall the backlog is dropped, not replayed.
+        const gap = now - lastTick;
         lastTick += due * interval;
         const behind = now - lastTick;
         if (behind > interval) {
           // Ticks the target rate called for and the sketch could not keep
           // up with. A gap of a second or more is a hidden tab, not a slow
           // frame, and is not counted.
-          if (behind < 1000) {
+          if (gap < 1000) {
             state.droppedFrames += Math.floor(behind / interval);
           }
           lastTick = now;
@@ -616,7 +611,7 @@ function stopLoop(): void {
   }
 }
 
-async function captureCanvasPngNow(): Promise<CapturePngResult> {
+async function captureCanvasPng(): Promise<CapturePngResult> {
   if (!state.canvas) {
     throw new Error('Worker has no OffscreenCanvas to capture');
   }
@@ -626,8 +621,11 @@ async function captureCanvasPngNow(): Promise<CapturePngResult> {
   let varied = false;
 
   try {
-    const gl = (state.canvas.getContext('webgl2') ??
-      state.canvas.getContext('webgl')) as WebGLRenderingContext | null;
+    // Bloom creates its context with the first picture. If the capture comes
+    // first, its attributes stay for good, so they must be the ones Bloom uses.
+    const attributes = { antialias: false, preserveDrawingBuffer: true };
+    const gl = (state.canvas.getContext('webgl2', attributes) ??
+      state.canvas.getContext('webgl', attributes)) as WebGLRenderingContext | null;
     if (gl && width > 0 && height > 0) {
       const pixels = new Uint8Array(width * height * 4);
       gl.readPixels(0, 0, width, height, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
@@ -662,18 +660,6 @@ async function captureCanvasPngNow(): Promise<CapturePngResult> {
       varied,
     },
   };
-}
-
-function captureCanvasPng(): Promise<CapturePngResult> {
-  if (!state.canvas) {
-    return Promise.reject(new Error('Worker has no OffscreenCanvas to capture'));
-  }
-  if (state.running && !state.renderOnMainThread && state.renderer) {
-    return new Promise<CapturePngResult>((resolve, reject) => {
-      state.pendingCaptures.push({ resolve, reject });
-    });
-  }
-  return captureCanvasPngNow();
 }
 
 self.onmessage = async (event: MessageEvent<WorkerMessage>) => {

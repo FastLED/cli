@@ -239,6 +239,8 @@ async function loadAssetEntries(): Promise<AssetManifestEntry[]> {
 export class FastLEDRuntime {
   public worker: Worker | null = null;
   public isWorkerActive = false;
+  /** True from the end of the sketch's setup() until its worker is gone. */
+  public isSketchReady = false;
   public renderOnMainThread = false;
   public readonly capabilities: WorkerCapabilities;
   public readonly audio: FastLEDAudioEngine;
@@ -323,6 +325,9 @@ export class FastLEDRuntime {
     this.canvas = canvas;
     this.disposed = false;
     this.startBuildStream();
+    if (this.worker) {
+      this.releaseWorker('Sketch replaced');
+    }
 
     try {
       engineStore.setStatus('booting', null);
@@ -435,6 +440,7 @@ export class FastLEDRuntime {
       await this.sendMessageWithResponse({ type: 'start', payload: {} }, [], 20_000);
       if (this.disposed) return;
       reportAsset('log', 'Sketch setup() completed');
+      this.setSketchReady(true);
       engineStore.setStatus('ready', null);
       engineStore.setRunning(true);
     } catch (error) {
@@ -890,6 +896,7 @@ export class FastLEDRuntime {
 
   setUiValue(id: string | number, value: UIValue, immediate = false): void {
     const key = String(id);
+    const previousValue = engineStore.getUiValue(key);
     engineStore.setUiValue(id, value);
     this.scheduleSessionSave();
     this.queuedUiChanges[key] = value;
@@ -902,6 +909,8 @@ export class FastLEDRuntime {
     } else if (this.uiFlushRafId === null) {
       this.uiFlushRafId = window.requestAnimationFrame(this.flushQueuedUiChanges);
     }
+    // Last, because a listener may change this control again.
+    fastLEDEvents.emit('ui:changed', { elementId: key, value, previousValue });
   }
 
   /** Sets every control that `values` names; unknown names are ignored. Returns how many were set. */
@@ -1190,7 +1199,7 @@ export class FastLEDRuntime {
     const state = engineStore.getSnapshot();
     const workerCapture = !this.renderOnMainThread && this.worker && this.isWorkerActive
       ? async (): Promise<Blob | null> => {
-          const resp = (await this.sendMessageWithResponse({ type: 'fastled_test_capture' }, [], 5000)) as {
+          const resp = (await this.sendMessageWithResponse({ type: 'fastled_test_capture' })) as {
             bytes?: ArrayBuffer;
           };
           return resp?.bytes ? new Blob([resp.bytes], { type: 'image/png' }) : null;
@@ -1220,7 +1229,6 @@ export class FastLEDRuntime {
         this.mainFrameRafId = null;
       }
     }
-    this.queuedUiChanges = {};
     this.pendingMainFrame = null;
     this.recorder.stop();
     this.audio.dispose();
@@ -1239,6 +1247,15 @@ export class FastLEDRuntime {
     this.worker = null;
     this.isWorkerActive = false;
     this.assetsInstalled = false;
+    // Meant for this sketch, not for the next one.
+    this.queuedUiChanges = {};
+    this.setSketchReady(false);
+  }
+
+  private setSketchReady(ready: boolean): void {
+    this.isSketchReady = ready;
+    // `false` is sent even if startup never got as far as `true`.
+    fastLEDEvents.emit('sketch:ready', { ready });
   }
 }
 
