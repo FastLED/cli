@@ -193,14 +193,35 @@ pub(crate) fn purge_fastled_cache(fastled_path: Option<&str>) {
 // Build-status IPC (Rust writes, loading page polls)
 // ---------------------------------------------------------------------------
 
+/// `build` changes with every write. The stream replays nothing, so a page
+/// whose stream was down for a whole build sees `success` before and after;
+/// the number is how it tells that the build is a newer one.
 pub(crate) fn write_build_status(output_dir: &Path, status: &str, message: &str) {
     let status_file = output_dir.join("build-status.json");
     let json = format!(
-        r#"{{"status":"{}","message":"{}"}}"#,
+        r#"{{"status":"{}","message":"{}","build":{}}}"#,
         status,
-        message.replace('\\', "\\\\").replace('"', "\\\"")
+        message.replace('\\', "\\\\").replace('"', "\\\""),
+        next_build_number()
     );
     let _ = std::fs::write(status_file, json);
+}
+
+/// Milliseconds since the epoch, and never the same value twice in a run.
+fn next_build_number() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+    let mut last = LAST.load(Ordering::Relaxed);
+    loop {
+        let next = now.max(last + 1);
+        match LAST.compare_exchange(last, next, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => return next,
+            Err(seen) => last = seen,
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -368,6 +389,24 @@ mod tests {
 
     fn read_status(dir: &Path) -> String {
         std::fs::read_to_string(dir.join("build-status.json")).unwrap()
+    }
+
+    #[test]
+    fn every_status_write_carries_a_new_build_number() {
+        let dir = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
+        let number = |text: &str| -> u64 {
+            let tail = text.rsplit("\"build\":").next().unwrap();
+            tail.trim_end_matches('}').parse().unwrap()
+        };
+        write_build_status(dir.path(), "success", "Done");
+        let first = read_status(dir.path());
+        assert!(
+            first.starts_with(r#"{"status":"success","message":"Done","build":"#),
+            "got: {first}"
+        );
+        write_build_status(dir.path(), "success", "Done");
+        let second = read_status(dir.path());
+        assert!(number(&second) > number(&first), "{first} then {second}");
     }
 
     #[test]
