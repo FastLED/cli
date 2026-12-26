@@ -1220,7 +1220,7 @@ fn with_toolchain_lock<T>(base: &Path, action: impl FnOnce() -> Result<T>) -> Re
     let lock_path = base.join(".fastled-toolchain.lock");
     let lock = fs::File::create(&lock_path)
         .with_context(|| format!("create toolchain lock {}", lock_path.display()))?;
-    let guard = kernal_api::platform::fs::lock_exclusive(&lock)
+    let guard = crate::unbounded::lock_exclusive(&lock)
         .with_context(|| format!("lock toolchain state {}", lock_path.display()))?;
     let result = action();
     drop(guard);
@@ -2215,7 +2215,12 @@ mod tests {
             .enable_all()
             .build()
             .expect("build an outer runtime");
-        let reachable = runtime.run(async { super::head_check("http://127.0.0.1:1/") });
+        let reachable = runtime
+            .run_within(
+                async { super::head_check("http://127.0.0.1:1/") },
+                std::time::Duration::from_secs(60),
+            )
+            .expect("test finishes within 60 s");
         assert!(!reachable, "nothing listens on port 1");
     }
 

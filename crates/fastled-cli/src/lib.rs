@@ -31,6 +31,7 @@ mod source;
 mod terminal;
 mod test_events;
 mod test_mode;
+mod unbounded;
 pub mod viewer;
 pub mod wasm_build;
 mod watcher;

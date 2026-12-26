@@ -92,7 +92,7 @@ where
         .write(true)
         .open(&lock_path)
         .with_context(|| format!("open cache upgrade lock {}", lock_path.display()))?;
-    let _guard = kernal_api::platform::fs::lock_exclusive(&lock)
+    let _guard = crate::unbounded::lock_exclusive(&lock)
         .with_context(|| format!("lock cache upgrade state {}", lock_path.display()))?;
 
     // Another process may have completed the cleanup while this process was

@@ -480,7 +480,7 @@ impl CacheLock {
             .truncate(false)
             .open(&path)
             .with_context(|| format!("open cache lock {}", path.display()))?;
-        let lock = kernal_api::platform::fs::lock_exclusive_owned(file)
+        let lock = crate::unbounded::lock_exclusive_owned(file)
             .with_context(|| format!("lock cache key {fingerprint}"))?;
         Ok(Self { _lock: lock })
     }

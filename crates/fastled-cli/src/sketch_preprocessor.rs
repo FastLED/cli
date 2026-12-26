@@ -318,8 +318,7 @@ fn write_snapshot(request: &SnapshotRequest, force_disk_refresh: bool) -> Result
         .write(true)
         .open(&lock_path)
         .with_context(|| format!("open IntelliSense lock {}", lock_path.display()))?;
-    let _guard =
-        kernal_api::platform::fs::lock_exclusive(&lock).context("lock IntelliSense snapshot")?;
+    let _guard = crate::unbounded::lock_exclusive(&lock).context("lock IntelliSense snapshot")?;
 
     if let Some(existing) = read_manifest(&cache_dir) {
         if !force_disk_refresh && existing.generation > request.generation {

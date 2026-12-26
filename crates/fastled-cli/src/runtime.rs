@@ -553,7 +553,7 @@ fn lock_runtime_root(run_root: &Path) -> Result<kernal_api::platform::fs::OwnedF
         .truncate(false)
         .open(&lock_path)
         .with_context(|| format!("cannot open {}", lock_path.display()))?;
-    kernal_api::platform::fs::lock_exclusive_owned(file)
+    crate::unbounded::lock_exclusive_owned(file)
         .with_context(|| format!("cannot lock {}", lock_path.display()))
 }
 

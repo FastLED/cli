@@ -254,8 +254,7 @@ impl Session {
         // that is not reading, and keeps the replay buffer filling either way.
         match sink {
             Some(sink) => {
-                if sink
-                    .blocking_send(WebSocketMessage::Binary(bytes.to_vec()))
+                if crate::unbounded::blocking_send(&sink, WebSocketMessage::Binary(bytes.to_vec()))
                     .is_err()
                 {
                     self.detach();
@@ -302,7 +301,7 @@ impl Session {
             .sink
             .clone();
         if let Some(sink) = sink {
-            let _ = sink.blocking_send(WebSocketMessage::Text(text));
+            let _ = crate::unbounded::blocking_send(&sink, WebSocketMessage::Text(text));
         }
     }
 
@@ -730,8 +729,7 @@ pub(crate) async fn connect(
     // before anything new arrives.
     let replay = session.attach(output_tx.clone());
     for chunk in replay.chunks(REPLAY_CHUNK_BYTES) {
-        if output_tx
-            .send(WebSocketMessage::Binary(chunk.to_vec()))
+        if crate::unbounded::send(&output_tx, WebSocketMessage::Binary(chunk.to_vec()))
             .await
             .is_err()
         {
@@ -742,9 +740,11 @@ pub(crate) async fn connect(
     if sessions.survives_disconnect() {
         if let Ok(token) = mint_token().await {
             session.issue_token(token.clone());
-            let _ = output_tx
-                .send(WebSocketMessage::Text(session_frame(session.id(), &token)))
-                .await;
+            let _ = crate::unbounded::send(
+                &output_tx,
+                WebSocketMessage::Text(session_frame(session.id(), &token)),
+            )
+            .await;
         }
     }
 
@@ -775,14 +775,14 @@ pub(crate) async fn connect(
             }
         }
         input_closed_task.store(true, Ordering::Relaxed);
-        let _ = input_done.send(()).await;
+        let _ = crate::unbounded::send(&input_done, ()).await;
     });
     drop(output_tx);
 
     let pump_done = done_tx;
     let pump_closed = Arc::clone(&input_closed);
     let pump = async_engine::launch(async move {
-        while let Some(message) = output_rx.recv().await {
+        while let Some(message) = crate::unbounded::recv(&mut output_rx).await {
             if matches!(message, WebSocketMessage::Binary(_)) {
                 while pending_writes.load(Ordering::Relaxed) >= 16 {
                     if pump_closed.load(Ordering::Relaxed) {
@@ -796,13 +796,13 @@ pub(crate) async fn connect(
                 break;
             }
         }
-        let _ = pump_done.send(()).await;
+        let _ = crate::unbounded::send(&pump_done, ()).await;
     });
     // Whichever comes first ends this connection: the client leaving, or the
     // session finishing. Waiting here rather than on the next failed write is
     // what lets an idle session detach promptly, which is what makes its
     // reattach token usable (#254).
-    let _ = done_rx.recv().await;
+    let _ = crate::unbounded::recv(&mut done_rx).await;
     input_task.cancel();
     pump.cancel();
     // The client is gone. A configured agent session keeps running for a

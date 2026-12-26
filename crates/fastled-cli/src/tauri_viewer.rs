@@ -698,7 +698,10 @@ fn run_viewer(options: ViewerOptions) -> Result<(), String> {
         .name("fastled-viewer-lifecycle".into())
         .spawn(move || {
             let _exit = ViewerExitRequest(client.clone());
-            runtime.run(async move {
+            // The window lives until its user closes it, so this wait has no
+            // deadline on purpose (see the library's `unbounded` module).
+            #[allow(deprecated)]
+            let outcome = runtime.run(async move {
                 let permissions = WebviewPermissions::deny_all().allow_user_media();
                 let webview = client
                     .open_webview_with_bootstrap(&options.url, window, permissions, bootstrap)
@@ -710,7 +713,8 @@ fn run_viewer(options: ViewerOptions) -> Result<(), String> {
                     Err(WebviewError::WindowClosed) | Ok(()) => Ok(()),
                     Err(error) => Err(error),
                 }
-            })
+            });
+            outcome
         })
         .map_err(|error| error.to_string())?;
     let host_code = host.run();

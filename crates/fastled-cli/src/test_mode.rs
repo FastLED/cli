@@ -95,7 +95,7 @@ pub(crate) async fn run_test_commands(
     tx: async_engine::Sender<TestCommandEvent>,
 ) {
     let result = run_test_commands_inner(commands, sketch_dir, &tx).await;
-    let _ = tx.send(TestCommandEvent::Done(result)).await;
+    let _ = crate::unbounded::send(&tx, TestCommandEvent::Done(result)).await;
 }
 
 async fn run_test_commands_inner(
@@ -104,7 +104,10 @@ async fn run_test_commands_inner(
     tx: &async_engine::Sender<TestCommandEvent>,
 ) -> Result<(), String> {
     for (index, command_text) in commands.iter().enumerate() {
-        if tx.send(TestCommandEvent::Start { index }).await.is_err() {
+        if crate::unbounded::send(tx, TestCommandEvent::Start { index })
+            .await
+            .is_err()
+        {
             return Ok(());
         }
         let mut command = shell_command(command_text, sketch_dir.as_path());
@@ -153,17 +156,22 @@ async fn run_test_commands_inner(
                 async_engine::sleep_until(next_exit_check).await;
                 continue;
             }
-            if let Ok(item) = async_engine::timeout_at(next_exit_check, output_rx.recv()).await {
+            if let Ok(item) =
+                async_engine::timeout_at(next_exit_check, crate::unbounded::recv(&mut output_rx))
+                    .await
+            {
                 match item {
                     Some((stream, line)) => {
-                        if tx
-                            .send(TestCommandEvent::Output {
+                        if crate::unbounded::send(
+                            tx,
+                            TestCommandEvent::Output {
                                 index,
                                 stream,
                                 line,
-                            })
-                            .await
-                            .is_err()
+                            },
+                        )
+                        .await
+                        .is_err()
                         {
                             return Ok(());
                         }
@@ -188,16 +196,18 @@ async fn run_test_commands_inner(
                     COMMAND_OUTPUT_DRAIN_TIMEOUT.as_millis(),
                 ));
             }
-            match async_engine::timeout(remaining, output_rx.recv()).await {
+            match async_engine::timeout(remaining, crate::unbounded::recv(&mut output_rx)).await {
                 Ok(Some((stream, line))) => {
-                    if tx
-                        .send(TestCommandEvent::Output {
+                    if crate::unbounded::send(
+                        tx,
+                        TestCommandEvent::Output {
                             index,
                             stream,
                             line,
-                        })
-                        .await
-                        .is_err()
+                        },
+                    )
+                    .await
+                    .is_err()
                     {
                         return Ok(());
                     }
@@ -211,8 +221,7 @@ async fn run_test_commands_inner(
                 }
             }
         }
-        if tx
-            .send(TestCommandEvent::Exit { index, code })
+        if crate::unbounded::send(tx, TestCommandEvent::Exit { index, code })
             .await
             .is_err()
         {
@@ -248,7 +257,7 @@ fn spawn_reader<R: std::io::Read + Send + 'static>(
                 bytes.pop();
             }
             let line = String::from_utf8_lossy(&bytes).into_owned();
-            if tx.blocking_send((stream, line)).is_err() {
+            if crate::unbounded::blocking_send(&tx, (stream, line)).is_err() {
                 break;
             }
         }
@@ -476,7 +485,7 @@ pub(crate) async fn wait_for_ready(
     timeout: Duration,
 ) -> TestOutcome {
     match async_engine::timeout(timeout, async {
-        while let Some(event) = rx.recv().await {
+        while let Some(event) = crate::unbounded::recv_unbounded(rx).await {
             if matches!(event, TestEvent::Ready) {
                 return true;
             }
@@ -500,10 +509,13 @@ mod tests {
     async fn next_command_event(
         rx: &mut async_engine::Receiver<TestCommandEvent>,
     ) -> TestCommandEvent {
-        async_engine::timeout(COMMAND_TEST_TIMEOUT, rx.recv())
-            .await
-            .expect("command runner did not emit an event before the test deadline")
-            .expect("command runner closed its event channel before Done")
+        async_engine::timeout(
+            COMMAND_TEST_TIMEOUT,
+            rx.recv_within(std::time::Duration::from_secs(60)),
+        )
+        .await
+        .expect("command runner did not emit an event before the test deadline")
+        .expect("command runner closed its event channel before Done")
     }
 
     #[test]
@@ -550,11 +562,15 @@ mod tests {
             .enable_all()
             .build()
             .unwrap()
-            .run(async {
-                let (_tx, mut rx) = async_engine::unbounded_channel();
-                let outcome = wait_for_ready(&mut rx, Duration::from_millis(1)).await;
-                assert_eq!(outcome, TestOutcome::ReadyTimeout);
-            });
+            .run_within(
+                async {
+                    let (_tx, mut rx) = async_engine::unbounded_channel();
+                    let outcome = wait_for_ready(&mut rx, Duration::from_millis(1)).await;
+                    assert_eq!(outcome, TestOutcome::ReadyTimeout);
+                },
+                std::time::Duration::from_secs(60),
+            )
+            .expect("test finishes within 60 s");
     }
 
     #[test]
@@ -617,33 +633,39 @@ mod tests {
             .enable_all()
             .build()
             .unwrap()
-            .run(async {
-                let temp = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
-                let (tx, mut rx) = async_engine::channel(256);
-                let task = async_engine::launch(run_test_commands(
-                    vec!["(while :; do printf 'output\\n'; done) & sleep 0.05".to_string()],
-                    NormalizedPath::new(temp.path()),
-                    tx,
-                ));
-                let mut saw_output = false;
-                let result = async_engine::timeout(Duration::from_secs(3), async {
-                    while let Some(event) = rx.recv().await {
-                        saw_output |= matches!(&event, TestCommandEvent::Output { .. });
-                        if let TestCommandEvent::Done(result) = event {
-                            return result;
+            .run_within(
+                async {
+                    let temp = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
+                    let (tx, mut rx) = async_engine::channel(256);
+                    let task = async_engine::launch(run_test_commands(
+                        vec!["(while :; do printf 'output\\n'; done) & sleep 0.05".to_string()],
+                        NormalizedPath::new(temp.path()),
+                        tx,
+                    ));
+                    let mut saw_output = false;
+                    let result = async_engine::timeout(Duration::from_secs(3), async {
+                        while let Ok(event) =
+                            rx.recv_within(std::time::Duration::from_secs(60)).await
+                        {
+                            saw_output |= matches!(&event, TestCommandEvent::Output { .. });
+                            if let TestCommandEvent::Done(result) = event {
+                                return result;
+                            }
                         }
-                    }
-                    Err("command channel closed without completion".to_string())
-                })
-                .await
-                .expect("continuous descendant output starved shell exit observation");
-                assert!(result.is_ok(), "{result:?}");
-                assert!(saw_output, "the fixture must exercise the output path");
-                async_engine::timeout(Duration::from_secs(1), task)
+                        Err("command channel closed without completion".to_string())
+                    })
                     .await
-                    .unwrap()
-                    .unwrap();
-            });
+                    .expect("continuous descendant output starved shell exit observation");
+                    assert!(result.is_ok(), "{result:?}");
+                    assert!(saw_output, "the fixture must exercise the output path");
+                    async_engine::timeout(Duration::from_secs(1), task)
+                        .await
+                        .unwrap()
+                        .unwrap();
+                },
+                std::time::Duration::from_secs(60),
+            )
+            .expect("test finishes within 60 s");
     }
 
     #[test]
@@ -652,26 +674,30 @@ mod tests {
             .enable_all()
             .build()
             .unwrap();
-        rt.run(async {
-            #[cfg(windows)]
-            let mut command = {
-                let mut command = Command::new("cmd");
-                command.args(["/C", "ping -n 3 127.0.0.1 >NUL"]);
-                command
-            };
-            #[cfg(not(windows))]
-            let mut command = {
-                let mut command = Command::new("sh");
-                command.args(["-c", "sleep 2"]);
-                command
-            };
-            let started = std::time::Instant::now();
-            let result = run_contained_command(&rt, &mut command, Duration::from_millis(30))
-                .await
-                .unwrap();
-            assert_eq!(result, TimedCommandResult::TimedOut);
-            assert!(started.elapsed() < Duration::from_secs(1));
-        });
+        rt.run_within(
+            async {
+                #[cfg(windows)]
+                let mut command = {
+                    let mut command = Command::new("cmd");
+                    command.args(["/C", "ping -n 3 127.0.0.1 >NUL"]);
+                    command
+                };
+                #[cfg(not(windows))]
+                let mut command = {
+                    let mut command = Command::new("sh");
+                    command.args(["-c", "sleep 2"]);
+                    command
+                };
+                let started = std::time::Instant::now();
+                let result = run_contained_command(&rt, &mut command, Duration::from_millis(30))
+                    .await
+                    .unwrap();
+                assert_eq!(result, TimedCommandResult::TimedOut);
+                assert!(started.elapsed() < Duration::from_secs(1));
+            },
+            std::time::Duration::from_secs(60),
+        )
+        .expect("test finishes within 60 s");
     }
 
     #[test]
@@ -680,59 +706,59 @@ mod tests {
             .enable_all()
             .build()
             .unwrap()
-            .run(async {
-                let temp = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
-                #[cfg(windows)]
-                let commands = vec![
-                    "echo A>order.txt".to_string(),
-                    "echo B>>order.txt & echo out & echo err 1>&2".to_string(),
-                ];
-                #[cfg(not(windows))]
-                let commands = vec![
-                    "printf A >> order.txt".to_string(),
-                    "printf B >> order.txt; printf out; printf err >&2".to_string(),
-                ];
-                let (tx, mut rx) = async_engine::channel(256);
-                let task = async_engine::launch(run_test_commands(
-                    commands,
-                    NormalizedPath::new(temp.path()),
-                    tx,
-                ));
-                let mut outputs = Vec::new();
-                let done = loop {
-                    let event = next_command_event(&mut rx).await;
-                    match event {
-                        TestCommandEvent::Output { stream, line, .. } => {
-                            outputs.push((stream, line))
+            .run_within(
+                async {
+                    let temp = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
+                    #[cfg(windows)]
+                    let commands = vec![
+                        "echo A>order.txt".to_string(),
+                        "echo B>>order.txt & echo out & echo err 1>&2".to_string(),
+                    ];
+                    #[cfg(not(windows))]
+                    let commands = vec![
+                        "printf A >> order.txt".to_string(),
+                        "printf B >> order.txt; printf out; printf err >&2".to_string(),
+                    ];
+                    let (tx, mut rx) = async_engine::channel(256);
+                    let task = async_engine::launch(run_test_commands(
+                        commands,
+                        NormalizedPath::new(temp.path()),
+                        tx,
+                    ));
+                    let mut outputs = Vec::new();
+                    let done = loop {
+                        let event = next_command_event(&mut rx).await;
+                        match event {
+                            TestCommandEvent::Output { stream, line, .. } => {
+                                outputs.push((stream, line))
+                            }
+                            TestCommandEvent::Done(result) => break result,
+                            TestCommandEvent::Start { .. } | TestCommandEvent::Exit { .. } => {}
                         }
-                        TestCommandEvent::Done(result) => break result,
-                        TestCommandEvent::Start { .. } | TestCommandEvent::Exit { .. } => {}
-                    }
-                };
-                async_engine::timeout(COMMAND_TEST_TIMEOUT, task)
-                    .await
-                    .expect("command runner task did not complete before the test deadline")
-                    .unwrap();
-                assert!(done.is_ok());
-                assert!(matches!(
-                    rx.try_recv(),
-                    Err(async_engine::TryRecvError::Disconnected)
-                ));
-                let order = std::fs::read_to_string(temp.path().join("order.txt")).unwrap();
-                assert_eq!(order.split_whitespace().collect::<String>(), "AB");
-                assert!(
-                    outputs
+                    };
+                    async_engine::timeout(COMMAND_TEST_TIMEOUT, task)
+                        .await
+                        .expect("command runner task did not complete before the test deadline")
+                        .unwrap();
+                    assert!(done.is_ok());
+                    assert!(matches!(
+                        rx.try_recv(),
+                        Err(async_engine::TryRecvError::Disconnected)
+                    ));
+                    let order = std::fs::read_to_string(temp.path().join("order.txt")).unwrap();
+                    assert_eq!(order.split_whitespace().collect::<String>(), "AB");
+                    assert!(outputs
                         .iter()
                         .any(|(stream, line)| *stream == CommandStream::Stdout
-                            && line.contains("out"))
-                );
-                assert!(
-                    outputs
+                            && line.contains("out")));
+                    assert!(outputs
                         .iter()
                         .any(|(stream, line)| *stream == CommandStream::Stderr
-                            && line.contains("err"))
-                );
-            });
+                            && line.contains("err")));
+                },
+                std::time::Duration::from_secs(60),
+            )
+            .expect("test finishes within 60 s");
     }
 
     #[test]
@@ -741,41 +767,45 @@ mod tests {
             .enable_all()
             .build()
             .unwrap()
-            .run(async {
-                let temp = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
-                #[cfg(windows)]
-                let commands = vec![
-                    "exit /b 7".to_string(),
-                    "echo SHOULD_NOT_RUN > later.txt".to_string(),
-                ];
-                #[cfg(not(windows))]
-                let commands = vec![
-                    "exit 7".to_string(),
-                    "echo SHOULD_NOT_RUN > later.txt".to_string(),
-                ];
-                let (tx, mut rx) = async_engine::channel(256);
-                let task = async_engine::launch(run_test_commands(
-                    commands,
-                    NormalizedPath::new(temp.path()),
-                    tx,
-                ));
-                let result = loop {
-                    let event = next_command_event(&mut rx).await;
-                    if let TestCommandEvent::Done(value) = event {
-                        break value;
-                    }
-                };
-                async_engine::timeout(COMMAND_TEST_TIMEOUT, task)
-                    .await
-                    .expect("command runner task did not complete before the test deadline")
-                    .unwrap();
-                assert!(result.is_err());
-                assert!(matches!(
-                    rx.try_recv(),
-                    Err(async_engine::TryRecvError::Disconnected)
-                ));
-                assert!(!temp.path().join("later.txt").exists());
-            });
+            .run_within(
+                async {
+                    let temp = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
+                    #[cfg(windows)]
+                    let commands = vec![
+                        "exit /b 7".to_string(),
+                        "echo SHOULD_NOT_RUN > later.txt".to_string(),
+                    ];
+                    #[cfg(not(windows))]
+                    let commands = vec![
+                        "exit 7".to_string(),
+                        "echo SHOULD_NOT_RUN > later.txt".to_string(),
+                    ];
+                    let (tx, mut rx) = async_engine::channel(256);
+                    let task = async_engine::launch(run_test_commands(
+                        commands,
+                        NormalizedPath::new(temp.path()),
+                        tx,
+                    ));
+                    let result = loop {
+                        let event = next_command_event(&mut rx).await;
+                        if let TestCommandEvent::Done(value) = event {
+                            break value;
+                        }
+                    };
+                    async_engine::timeout(COMMAND_TEST_TIMEOUT, task)
+                        .await
+                        .expect("command runner task did not complete before the test deadline")
+                        .unwrap();
+                    assert!(result.is_err());
+                    assert!(matches!(
+                        rx.try_recv(),
+                        Err(async_engine::TryRecvError::Disconnected)
+                    ));
+                    assert!(!temp.path().join("later.txt").exists());
+                },
+                std::time::Duration::from_secs(60),
+            )
+            .expect("test finishes within 60 s");
     }
 
     #[test]
@@ -784,37 +814,41 @@ mod tests {
             .enable_all()
             .build()
             .unwrap()
-            .run(async {
-                let temp = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
-                #[cfg(windows)]
-                let command =
-                    "start /B cmd /C \"ping -n 20 127.0.0.1 >NUL & echo LATE > late.txt\"";
-                #[cfg(not(windows))]
-                let command = "(sleep 20; echo LATE > late.txt) &";
-                let (tx, mut rx) = async_engine::channel(256);
-                let task = async_engine::launch(run_test_commands(
-                    vec![command.to_string()],
-                    NormalizedPath::new(temp.path()),
-                    tx,
-                ));
+            .run_within(
+                async {
+                    let temp = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
+                    #[cfg(windows)]
+                    let command =
+                        "start /B cmd /C \"ping -n 20 127.0.0.1 >NUL & echo LATE > late.txt\"";
+                    #[cfg(not(windows))]
+                    let command = "(sleep 20; echo LATE > late.txt) &";
+                    let (tx, mut rx) = async_engine::channel(256);
+                    let task = async_engine::launch(run_test_commands(
+                        vec![command.to_string()],
+                        NormalizedPath::new(temp.path()),
+                        tx,
+                    ));
 
-                let result = loop {
-                    if let TestCommandEvent::Done(value) = next_command_event(&mut rx).await {
-                        break value;
+                    let result = loop {
+                        if let TestCommandEvent::Done(value) = next_command_event(&mut rx).await {
+                            break value;
+                        }
+                    };
+                    async_engine::timeout(COMMAND_TEST_TIMEOUT, task)
+                        .await
+                        .expect("command runner task did not complete before the test deadline")
+                        .unwrap();
+                    // Report the runner's message: this has failed intermittently
+                    // on hosted macOS runners and a bare is_ok() hid the cause.
+                    if let Err(error) = result {
+                        panic!("command runner returned an error: {error}");
                     }
-                };
-                async_engine::timeout(COMMAND_TEST_TIMEOUT, task)
-                    .await
-                    .expect("command runner task did not complete before the test deadline")
-                    .unwrap();
-                // Report the runner's message: this has failed intermittently
-                // on hosted macOS runners and a bare is_ok() hid the cause.
-                if let Err(error) = result {
-                    panic!("command runner returned an error: {error}");
-                }
-                async_engine::sleep(Duration::from_millis(300)).await;
-                assert!(!temp.path().join("late.txt").exists());
-            });
+                    async_engine::sleep(Duration::from_millis(300)).await;
+                    assert!(!temp.path().join("late.txt").exists());
+                },
+                std::time::Duration::from_secs(60),
+            )
+            .expect("test finishes within 60 s");
     }
 
     #[test]
@@ -823,39 +857,44 @@ mod tests {
             .enable_all()
             .build()
             .unwrap()
-            .run(async {
-                for drop_handle in [false, true] {
-                    let temp = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
-                    #[cfg(windows)]
-                    let command = "echo READY & ping -n 3 127.0.0.1 >NUL & echo LATE > late.txt";
-                    #[cfg(not(windows))]
-                    let command = "echo READY; sleep 1; echo LATE > late.txt";
-                    let (tx, mut rx) = async_engine::channel(256);
-                    let task = async_engine::launch(run_test_commands(
-                        vec![command.to_string()],
-                        NormalizedPath::new(temp.path()),
-                        tx,
-                    ));
-                    loop {
-                        match next_command_event(&mut rx).await {
-                            TestCommandEvent::Output { line, .. } if line.trim() == "READY" => {
-                                break
+            .run_within(
+                async {
+                    for drop_handle in [false, true] {
+                        let temp = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
+                        #[cfg(windows)]
+                        let command =
+                            "echo READY & ping -n 3 127.0.0.1 >NUL & echo LATE > late.txt";
+                        #[cfg(not(windows))]
+                        let command = "echo READY; sleep 1; echo LATE > late.txt";
+                        let (tx, mut rx) = async_engine::channel(256);
+                        let task = async_engine::launch(run_test_commands(
+                            vec![command.to_string()],
+                            NormalizedPath::new(temp.path()),
+                            tx,
+                        ));
+                        loop {
+                            match next_command_event(&mut rx).await {
+                                TestCommandEvent::Output { line, .. } if line.trim() == "READY" => {
+                                    break
+                                }
+                                TestCommandEvent::Start { .. } => {}
+                                event => panic!("unexpected event before cancellation: {event:?}"),
                             }
-                            TestCommandEvent::Start { .. } => {}
-                            event => panic!("unexpected event before cancellation: {event:?}"),
                         }
+                        if drop_handle {
+                            drop(task);
+                        } else {
+                            task.cancel();
+                            let _ = task.await;
+                        }
+                        // Wait beyond the command's normal completion time, so a live
+                        // escaped shell would actually have written the failure marker.
+                        async_engine::sleep(Duration::from_secs(3)).await;
+                        assert!(!temp.path().join("late.txt").exists());
                     }
-                    if drop_handle {
-                        drop(task);
-                    } else {
-                        task.cancel();
-                        let _ = task.await;
-                    }
-                    // Wait beyond the command's normal completion time, so a live
-                    // escaped shell would actually have written the failure marker.
-                    async_engine::sleep(Duration::from_secs(3)).await;
-                    assert!(!temp.path().join("late.txt").exists());
-                }
-            });
+                },
+                std::time::Duration::from_secs(60),
+            )
+            .expect("test finishes within 60 s");
     }
 }
