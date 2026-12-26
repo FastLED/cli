@@ -32,7 +32,7 @@ pub(crate) fn run_dwarf_source_smoke(output_dir: &Path) -> crate::error_compat::
         .enable_all()
         .build()
         .context("failed to create debug smoke runtime")?;
-    rt.run(async move {
+    crate::unbounded::run(&rt, async move {
         let addr =
             server::start_server(output_dir.clone(), output_dir, 0, None, debug_symbols, None)
                 .await?;

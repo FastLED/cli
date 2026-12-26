@@ -1231,7 +1231,7 @@ mod tests {
             .enable_all()
             .build()
             .unwrap()
-            .run(async {
+            .run_within(async {
         let (addr, dir) = setup_server().await;
         fs::write(dir.path().join("asset.js"), "hello").unwrap();
         for (method, path, status) in [
@@ -1272,7 +1272,8 @@ mod tests {
             "{response}"
         );
         assert!(response.ends_with("\r\n\r\n"), "{response}");
-            });
+            }, std::time::Duration::from_secs(60))
+            .expect("test finishes within 60 s");
     }
 
     #[test]
@@ -1281,7 +1282,7 @@ mod tests {
             .enable_all()
             .build()
             .unwrap()
-            .run(async {
+            .run_within(async {
         let (addr, _dir) = setup_server().await;
         let parser_error = raw_http(
             addr,
@@ -1304,7 +1305,8 @@ mod tests {
             assert!(response.contains("access-control-allow-origin: *\r\n"));
             assert!(response.contains("cache-control: no-cache, no-store, must-revalidate\r\n"));
         }
-            });
+            }, std::time::Duration::from_secs(60))
+            .expect("test finishes within 60 s");
     }
 
     #[test]
@@ -1313,18 +1315,22 @@ mod tests {
             .enable_all()
             .build()
             .unwrap()
-            .run(async {
-                let (addr, _dir) = setup_server().await;
-                let resp = http_request(
-                    HttpMethod::Post,
-                    &format!("http://{addr}/viewer-log"),
-                    &[],
-                    b"error: something broke",
-                )
-                .await
-                .unwrap();
-                assert_eq!(resp.status(), 204);
-            });
+            .run_within(
+                async {
+                    let (addr, _dir) = setup_server().await;
+                    let resp = http_request(
+                        HttpMethod::Post,
+                        &format!("http://{addr}/viewer-log"),
+                        &[],
+                        b"error: something broke",
+                    )
+                    .await
+                    .unwrap();
+                    assert_eq!(resp.status(), 204);
+                },
+                std::time::Duration::from_secs(60),
+            )
+            .expect("test finishes within 60 s");
     }
 
     #[test]
@@ -1333,7 +1339,7 @@ mod tests {
             .enable_all()
             .build()
             .unwrap()
-            .run(async {
+            .run_within(async {
         let dir = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
         fs::write(
             dir.path().join("fastled_background_worker.js"),
@@ -1466,8 +1472,8 @@ mod tests {
         assert_eq!(response.status(), 204);
         assert_eq!(fs::read(&screenshot).unwrap(), png);
         assert!(matches!(
-            rx.recv().await,
-            Some(TestEvent::ScreenshotSaved { name, .. }) if name == "frame-0"
+            rx.recv_within(std::time::Duration::from_secs(60)).await,
+            Ok(TestEvent::ScreenshotSaved { name, .. }) if name == "frame-0"
         ));
 
         // A persistence error must remain a product failure, never a saved
@@ -1484,10 +1490,11 @@ mod tests {
         .unwrap();
         assert_eq!(response.status(), 500);
         assert!(matches!(
-            rx.recv().await,
-            Some(TestEvent::Failure(message)) if message.contains("could not write screenshot")
+            rx.recv_within(std::time::Duration::from_secs(60)).await,
+            Ok(TestEvent::Failure(message)) if message.contains("could not write screenshot")
         ));
-            });
+            }, std::time::Duration::from_secs(60))
+            .expect("test finishes within 60 s");
     }
 
     #[test]
@@ -1496,16 +1503,20 @@ mod tests {
             .enable_all()
             .build()
             .unwrap()
-            .run(async {
-                let (addr, _dir) = setup_server().await;
-                let resp = http_get(format!("http://{addr}/")).await.unwrap();
-                assert_eq!(resp.status(), 200);
-                let body = response_text(resp).await;
-                assert!(
-                    body.contains("Compiling..."),
-                    "expected loading page, got: {body}"
-                );
-            });
+            .run_within(
+                async {
+                    let (addr, _dir) = setup_server().await;
+                    let resp = http_get(format!("http://{addr}/")).await.unwrap();
+                    assert_eq!(resp.status(), 200);
+                    let body = response_text(resp).await;
+                    assert!(
+                        body.contains("Compiling..."),
+                        "expected loading page, got: {body}"
+                    );
+                },
+                std::time::Duration::from_secs(60),
+            )
+            .expect("test finishes within 60 s");
     }
 
     /// Instant-launch failure UX (#148 acceptance criterion 5):
@@ -1518,30 +1529,34 @@ mod tests {
             .enable_all()
             .build()
             .unwrap()
-            .run(async {
-                let (addr, dir) = setup_server().await;
-                fs::write(
-                    dir.path().join("build-status.json"),
-                    r#"{"status":"error","message":"Compilation failed"}"#,
-                )
-                .unwrap();
-                let resp = http_get(format!("http://{addr}/")).await.unwrap();
-                assert_eq!(
+            .run_within(
+                async {
+                    let (addr, dir) = setup_server().await;
+                    fs::write(
+                        dir.path().join("build-status.json"),
+                        r#"{"status":"error","message":"Compilation failed"}"#,
+                    )
+                    .unwrap();
+                    let resp = http_get(format!("http://{addr}/")).await.unwrap();
+                    assert_eq!(
                     resp.status(),
                     200,
                     "viewer should land on the loading page, not 404/redirect, when compile failed"
                 );
-                let body = response_text(resp).await;
-                assert!(
-                    body.contains("Compiling..."),
-                    "expected loading page, got: {body}"
-                );
-                // Sanity check: the embedded JS knows how to render the error state.
-                assert!(
-                    body.contains("setError"),
-                    "loading page must include error-handling branch"
-                );
-            });
+                    let body = response_text(resp).await;
+                    assert!(
+                        body.contains("Compiling..."),
+                        "expected loading page, got: {body}"
+                    );
+                    // Sanity check: the embedded JS knows how to render the error state.
+                    assert!(
+                        body.contains("setError"),
+                        "loading page must include error-handling branch"
+                    );
+                },
+                std::time::Duration::from_secs(60),
+            )
+            .expect("test finishes within 60 s");
     }
 
     #[test]
@@ -1550,17 +1565,21 @@ mod tests {
             .enable_all()
             .build()
             .unwrap()
-            .run(async {
-                let (addr, dir) = setup_server().await;
-                fs::write(dir.path().join("index.html"), "<html>OK</html>").unwrap();
-                let resp = http_get(format!("http://{addr}/")).await.unwrap();
-                assert_eq!(resp.status(), 200);
-                let body = response_text(resp).await;
-                assert!(
-                    body.contains("OK"),
-                    "expected index.html content, got: {body}"
-                );
-            });
+            .run_within(
+                async {
+                    let (addr, dir) = setup_server().await;
+                    fs::write(dir.path().join("index.html"), "<html>OK</html>").unwrap();
+                    let resp = http_get(format!("http://{addr}/")).await.unwrap();
+                    assert_eq!(resp.status(), 200);
+                    let body = response_text(resp).await;
+                    assert!(
+                        body.contains("OK"),
+                        "expected index.html content, got: {body}"
+                    );
+                },
+                std::time::Duration::from_secs(60),
+            )
+            .expect("test finishes within 60 s");
     }
 
     #[test]
@@ -1569,14 +1588,18 @@ mod tests {
             .enable_all()
             .build()
             .unwrap()
-            .run(async {
-                let (addr, dir) = setup_server().await;
-                fs::write(dir.path().join("app.js"), "console.log('hi')").unwrap();
-                let resp = http_get(format!("http://{addr}/app.js")).await.unwrap();
-                assert_eq!(resp.status(), 200);
-                let ct = header_text(&resp, "content-type");
-                assert!(ct.contains("javascript"), "expected JS mime, got: {ct}");
-            });
+            .run_within(
+                async {
+                    let (addr, dir) = setup_server().await;
+                    fs::write(dir.path().join("app.js"), "console.log('hi')").unwrap();
+                    let resp = http_get(format!("http://{addr}/app.js")).await.unwrap();
+                    assert_eq!(resp.status(), 200);
+                    let ct = header_text(&resp, "content-type");
+                    assert!(ct.contains("javascript"), "expected JS mime, got: {ct}");
+                },
+                std::time::Duration::from_secs(60),
+            )
+            .expect("test finishes within 60 s");
     }
 
     #[test]
@@ -1585,16 +1608,20 @@ mod tests {
             .enable_all()
             .build()
             .unwrap()
-            .run(async {
-                let (addr, dir) = setup_server().await;
-                fs::write(dir.path().join("fastled.wasm"), [0x00, 0x61, 0x73, 0x6d]).unwrap();
-                let resp = http_get(format!("http://{addr}/fastled.wasm"))
-                    .await
-                    .unwrap();
-                assert_eq!(resp.status(), 200);
-                let ct = header_text(&resp, "content-type");
-                assert!(ct.contains("wasm"), "expected WASM mime, got: {ct}");
-            });
+            .run_within(
+                async {
+                    let (addr, dir) = setup_server().await;
+                    fs::write(dir.path().join("fastled.wasm"), [0x00, 0x61, 0x73, 0x6d]).unwrap();
+                    let resp = http_get(format!("http://{addr}/fastled.wasm"))
+                        .await
+                        .unwrap();
+                    assert_eq!(resp.status(), 200);
+                    let ct = header_text(&resp, "content-type");
+                    assert!(ct.contains("wasm"), "expected WASM mime, got: {ct}");
+                },
+                std::time::Duration::from_secs(60),
+            )
+            .expect("test finishes within 60 s");
     }
 
     #[test]
@@ -1603,14 +1630,18 @@ mod tests {
             .enable_all()
             .build()
             .unwrap()
-            .run(async {
-                let (addr, _dir) = setup_server().await;
-                let resp = http_get(format!("http://{addr}/")).await.unwrap();
-                let coep = header_text(&resp, "cross-origin-embedder-policy");
-                let coop = header_text(&resp, "cross-origin-opener-policy");
-                assert_eq!(coep, "require-corp");
-                assert_eq!(coop, "same-origin");
-            });
+            .run_within(
+                async {
+                    let (addr, _dir) = setup_server().await;
+                    let resp = http_get(format!("http://{addr}/")).await.unwrap();
+                    let coep = header_text(&resp, "cross-origin-embedder-policy");
+                    let coop = header_text(&resp, "cross-origin-opener-policy");
+                    assert_eq!(coep, "require-corp");
+                    assert_eq!(coop, "same-origin");
+                },
+                std::time::Duration::from_secs(60),
+            )
+            .expect("test finishes within 60 s");
     }
 
     #[test]
@@ -1619,13 +1650,17 @@ mod tests {
             .enable_all()
             .build()
             .unwrap()
-            .run(async {
-                let (addr, _dir) = setup_server().await;
-                let resp = http_get(format!("http://{addr}/nonexistent.js"))
-                    .await
-                    .unwrap();
-                assert_eq!(resp.status(), 404);
-            });
+            .run_within(
+                async {
+                    let (addr, _dir) = setup_server().await;
+                    let resp = http_get(format!("http://{addr}/nonexistent.js"))
+                        .await
+                        .unwrap();
+                    assert_eq!(resp.status(), 404);
+                },
+                std::time::Duration::from_secs(60),
+            )
+            .expect("test finishes within 60 s");
     }
 
     #[test]
@@ -1634,27 +1669,31 @@ mod tests {
             .enable_all()
             .build()
             .unwrap()
-            .run(async {
-                let (addr, dir) = setup_server().await;
-                // Initially no build-status.json -> 404
-                let resp = http_get(format!("http://{addr}/build-status.json"))
-                    .await
-                    .unwrap();
-                assert_eq!(resp.status(), 404);
+            .run_within(
+                async {
+                    let (addr, dir) = setup_server().await;
+                    // Initially no build-status.json -> 404
+                    let resp = http_get(format!("http://{addr}/build-status.json"))
+                        .await
+                        .unwrap();
+                    assert_eq!(resp.status(), 404);
 
-                // Write status file -> 200
-                fs::write(
-                    dir.path().join("build-status.json"),
-                    r#"{"status":"compiling","message":"Building..."}"#,
-                )
-                .unwrap();
-                let resp = http_get(format!("http://{addr}/build-status.json"))
-                    .await
+                    // Write status file -> 200
+                    fs::write(
+                        dir.path().join("build-status.json"),
+                        r#"{"status":"compiling","message":"Building..."}"#,
+                    )
                     .unwrap();
-                assert_eq!(resp.status(), 200);
-                let body = response_text(resp).await;
-                assert!(body.contains("compiling"));
-            });
+                    let resp = http_get(format!("http://{addr}/build-status.json"))
+                        .await
+                        .unwrap();
+                    assert_eq!(resp.status(), 200);
+                    let body = response_text(resp).await;
+                    assert!(body.contains("compiling"));
+                },
+                std::time::Duration::from_secs(60),
+            )
+            .expect("test finishes within 60 s");
     }
 
     #[test]
@@ -1663,17 +1702,21 @@ mod tests {
             .enable_all()
             .build()
             .unwrap()
-            .run(async {
-                let (addr, dir) = setup_server().await;
-                // Create a file outside the serve dir
-                let parent = dir.path().parent().unwrap();
-                fs::write(parent.join("secret.txt"), "top secret").unwrap();
-                let resp = http_get(format!("http://{addr}/../secret.txt"))
-                    .await
-                    .unwrap();
-                // Should not serve files outside the serve dir
-                assert_ne!(resp.status(), 200);
-            });
+            .run_within(
+                async {
+                    let (addr, dir) = setup_server().await;
+                    // Create a file outside the serve dir
+                    let parent = dir.path().parent().unwrap();
+                    fs::write(parent.join("secret.txt"), "top secret").unwrap();
+                    let resp = http_get(format!("http://{addr}/../secret.txt"))
+                        .await
+                        .unwrap();
+                    // Should not serve files outside the serve dir
+                    assert_ne!(resp.status(), 200);
+                },
+                std::time::Duration::from_secs(60),
+            )
+            .expect("test finishes within 60 s");
     }
 
     // ------------------------------------------------------------------
@@ -1686,14 +1729,18 @@ mod tests {
             .enable_all()
             .build()
             .unwrap()
-            .run(async {
-                // Server started without broadcast channel → /build-stream returns 404.
-                let (addr, _dir) = setup_server().await;
-                let resp = http_get(format!("http://{addr}/build-stream"))
-                    .await
-                    .unwrap();
-                assert_eq!(resp.status(), 404);
-            });
+            .run_within(
+                async {
+                    // Server started without broadcast channel → /build-stream returns 404.
+                    let (addr, _dir) = setup_server().await;
+                    let resp = http_get(format!("http://{addr}/build-stream"))
+                        .await
+                        .unwrap();
+                    assert_eq!(resp.status(), 404);
+                },
+                std::time::Duration::from_secs(60),
+            )
+            .expect("test finishes within 60 s");
     }
 
     #[test]
@@ -1702,67 +1749,74 @@ mod tests {
             .enable_all()
             .build()
             .unwrap()
-            .run(async {
-                let dir = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
-                let (tx, _rx) = async_engine::broadcast_channel::<String>(16).unwrap();
-                let addr = start_server(
-                    dir.path().to_path_buf(),
-                    dir.path().to_path_buf(),
-                    0,
-                    Some(tx.clone()),
-                    empty_handle(),
-                    None,
-                )
-                .await
-                .unwrap();
-                async_engine::sleep(std::time::Duration::from_millis(50)).await;
-
-                let url = format!("http://{addr}/build-stream");
-
-                // Connect to SSE endpoint.
-                let mut resp = http_get(url).await.unwrap();
-                assert_eq!(resp.status(), 200);
-                let ct = header_text(&resp, "content-type").to_string();
-                assert!(
-                    ct.contains("text/event-stream"),
-                    "expected event-stream content-type, got: {ct}"
-                );
-
-                // Give the server handler a moment to subscribe to the broadcast.
-                async_engine::sleep(std::time::Duration::from_millis(50)).await;
-
-                // Send test events.
-                tx.send(
-                    r#"{"type":"log","line":"Building sketch...","stream":"stdout"}"#.to_string(),
-                )
-                .unwrap();
-                tx.send(r#"{"type":"status","status":"success","message":"Done"}"#.to_string())
+            .run_within(
+                async {
+                    let dir = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
+                    let (tx, _rx) = async_engine::broadcast_channel::<String>(16).unwrap();
+                    let addr = start_server(
+                        dir.path().to_path_buf(),
+                        dir.path().to_path_buf(),
+                        0,
+                        Some(tx.clone()),
+                        empty_handle(),
+                        None,
+                    )
+                    .await
                     .unwrap();
+                    async_engine::sleep(std::time::Duration::from_millis(50)).await;
 
-                // Read SSE chunks until we see both events (or timeout).
-                let mut collected = String::new();
-                let deadline = std::time::Duration::from_secs(3);
-                let mut buffer = [0; 4096];
-                while let Ok(Ok(n)) = async_engine::timeout(deadline, resp.read(&mut buffer)).await
-                {
-                    if n == 0 {
-                        break;
-                    }
-                    collected.push_str(&String::from_utf8_lossy(&buffer[..n]));
-                    if collected.contains("Building sketch...") && collected.contains("success") {
-                        break;
-                    }
-                }
+                    let url = format!("http://{addr}/build-stream");
 
-                assert!(
-                    collected.contains("Building sketch..."),
-                    "expected log line in SSE body, got: {collected}"
-                );
-                assert!(
-                    collected.contains("success"),
-                    "expected status event in SSE body, got: {collected}"
-                );
-            });
+                    // Connect to SSE endpoint.
+                    let mut resp = http_get(url).await.unwrap();
+                    assert_eq!(resp.status(), 200);
+                    let ct = header_text(&resp, "content-type").to_string();
+                    assert!(
+                        ct.contains("text/event-stream"),
+                        "expected event-stream content-type, got: {ct}"
+                    );
+
+                    // Give the server handler a moment to subscribe to the broadcast.
+                    async_engine::sleep(std::time::Duration::from_millis(50)).await;
+
+                    // Send test events.
+                    tx.send(
+                        r#"{"type":"log","line":"Building sketch...","stream":"stdout"}"#
+                            .to_string(),
+                    )
+                    .unwrap();
+                    tx.send(r#"{"type":"status","status":"success","message":"Done"}"#.to_string())
+                        .unwrap();
+
+                    // Read SSE chunks until we see both events (or timeout).
+                    let mut collected = String::new();
+                    let deadline = std::time::Duration::from_secs(3);
+                    let mut buffer = [0; 4096];
+                    while let Ok(Ok(n)) =
+                        async_engine::timeout(deadline, resp.read(&mut buffer)).await
+                    {
+                        if n == 0 {
+                            break;
+                        }
+                        collected.push_str(&String::from_utf8_lossy(&buffer[..n]));
+                        if collected.contains("Building sketch...") && collected.contains("success")
+                        {
+                            break;
+                        }
+                    }
+
+                    assert!(
+                        collected.contains("Building sketch..."),
+                        "expected log line in SSE body, got: {collected}"
+                    );
+                    assert!(
+                        collected.contains("success"),
+                        "expected status event in SSE body, got: {collected}"
+                    );
+                },
+                std::time::Duration::from_secs(60),
+            )
+            .expect("test finishes within 60 s");
     }
 
     #[test]
@@ -1771,19 +1825,23 @@ mod tests {
             .enable_all()
             .build()
             .unwrap()
-            .run(async {
-                let (addr, _dir) = setup_server().await;
-                let resp = http_get(format!("http://{addr}/")).await.unwrap();
-                let body = response_text(resp).await;
-                assert!(
-                    body.contains("EventSource"),
-                    "loading page should use EventSource for SSE"
-                );
-                assert!(
-                    body.contains("/build-stream"),
-                    "loading page should connect to /build-stream"
-                );
-            });
+            .run_within(
+                async {
+                    let (addr, _dir) = setup_server().await;
+                    let resp = http_get(format!("http://{addr}/")).await.unwrap();
+                    let body = response_text(resp).await;
+                    assert!(
+                        body.contains("EventSource"),
+                        "loading page should use EventSource for SSE"
+                    );
+                    assert!(
+                        body.contains("/build-stream"),
+                        "loading page should connect to /build-stream"
+                    );
+                },
+                std::time::Duration::from_secs(60),
+            )
+            .expect("test finishes within 60 s");
     }
 
     /// Live compile log UX (#153): the loading page must classify and color
@@ -1849,12 +1907,17 @@ mod tests {
             .enable_all()
             .build()
             .unwrap()
-            .run(async {
-                let (addr, _dir) = setup_server().await;
-                let resp =
-                    post_json(addr, "/dwarfsource", path_document("sketchsource/foo.ino")).await;
-                assert_eq!(resp.status(), 400);
-            });
+            .run_within(
+                async {
+                    let (addr, _dir) = setup_server().await;
+                    let resp =
+                        post_json(addr, "/dwarfsource", path_document("sketchsource/foo.ino"))
+                            .await;
+                    assert_eq!(resp.status(), 400);
+                },
+                std::time::Duration::from_secs(60),
+            )
+            .expect("test finishes within 60 s");
     }
 
     #[test]
@@ -1863,46 +1926,50 @@ mod tests {
             .enable_all()
             .build()
             .unwrap()
-            .run(async {
-                let (addr, _dir) = setup_server().await;
-                for (content_type, body, status) in [
-                    ("text/plain", r#"{"path":"日本"}"#, 415),
-                    ("application/json", "{", 400),
-                    ("application/json", r#"{"path":1}"#, 422),
-                    ("application/json", r#"{}"#, 422),
-                    ("application/json", r#"{"path":"a","path":"b"}"#, 422),
-                    ("application/json", r#"[]"#, 422),
-                    ("application/json", r#"[1,2]"#, 422),
-                    ("application/json", r#"["a","b"]"#, 400),
-                    // Valid requests proceed to the missing-resolver response.
-                    ("application/json", r#"["日本"]"#, 400),
-                    (
-                        "application/json",
-                        r#"{"path":"日本","future":null,"future":true}"#,
-                        400,
-                    ),
-                    (
-                        "application/vnd.fastled+json; charset=utf-8",
-                        r#"{"path":"a"}"#,
-                        400,
-                    ),
-                ] {
-                    let response = http_request(
-                        HttpMethod::Post,
-                        &format!("http://{addr}/dwarfsource"),
-                        &[("Content-Type", content_type)],
-                        body.as_bytes(),
-                    )
-                    .await
-                    .unwrap();
-                    assert_eq!(response.status(), status, "{content_type}: {body}");
-                    if body.contains("日本") && status == 400 {
-                        assert!(response_text(response)
-                            .await
-                            .contains("resolver unavailable"));
+            .run_within(
+                async {
+                    let (addr, _dir) = setup_server().await;
+                    for (content_type, body, status) in [
+                        ("text/plain", r#"{"path":"日本"}"#, 415),
+                        ("application/json", "{", 400),
+                        ("application/json", r#"{"path":1}"#, 422),
+                        ("application/json", r#"{}"#, 422),
+                        ("application/json", r#"{"path":"a","path":"b"}"#, 422),
+                        ("application/json", r#"[]"#, 422),
+                        ("application/json", r#"[1,2]"#, 422),
+                        ("application/json", r#"["a","b"]"#, 400),
+                        // Valid requests proceed to the missing-resolver response.
+                        ("application/json", r#"["日本"]"#, 400),
+                        (
+                            "application/json",
+                            r#"{"path":"日本","future":null,"future":true}"#,
+                            400,
+                        ),
+                        (
+                            "application/vnd.fastled+json; charset=utf-8",
+                            r#"{"path":"a"}"#,
+                            400,
+                        ),
+                    ] {
+                        let response = http_request(
+                            HttpMethod::Post,
+                            &format!("http://{addr}/dwarfsource"),
+                            &[("Content-Type", content_type)],
+                            body.as_bytes(),
+                        )
+                        .await
+                        .unwrap();
+                        assert_eq!(response.status(), status, "{content_type}: {body}");
+                        if body.contains("日本") && status == 400 {
+                            assert!(response_text(response)
+                                .await
+                                .contains("resolver unavailable"));
+                        }
                     }
-                }
-            });
+                },
+                std::time::Duration::from_secs(60),
+            )
+            .expect("test finishes within 60 s");
     }
 
     #[test]
@@ -1942,51 +2009,55 @@ mod tests {
             .enable_all()
             .build()
             .unwrap()
-            .run(async {
-                let (addr, _dir) = setup_server().await;
-                let mut oversized = r#"{"path":"a"}"#.to_owned();
-                oversized.extend(std::iter::repeat_n(
-                    ' ',
-                    json::MAX_INPUT_BYTES + 1 - oversized.len(),
-                ));
-                let too_deep = format!(
-                    "{{\"path\":\"a\",\"extra\":{}0{}}}",
-                    "[".repeat(json::MAX_DEPTH + 1),
-                    "]".repeat(json::MAX_DEPTH + 1)
-                );
-                let too_many = format!(
-                    "{{\"path\":\"a\",\"extra\":[{}0]}}",
-                    "0,".repeat(json::MAX_NODES)
-                );
-                for body in [oversized, too_deep, too_many] {
-                    let response = HttpClient::new(HttpLimits {
-                        max_request_bytes: json::MAX_INPUT_BYTES + 4096,
-                        ..HttpLimits::default()
-                    })
-                    .unwrap()
-                    .execute(HttpRequest {
-                        method: HttpMethod::Post,
-                        url: &format!("http://{addr}/dwarfsource"),
-                        headers: &[("Content-Type", "application/json")],
-                        body: body.as_bytes(),
-                    })
+            .run_within(
+                async {
+                    let (addr, _dir) = setup_server().await;
+                    let mut oversized = r#"{"path":"a"}"#.to_owned();
+                    oversized.extend(std::iter::repeat_n(
+                        ' ',
+                        json::MAX_INPUT_BYTES + 1 - oversized.len(),
+                    ));
+                    let too_deep = format!(
+                        "{{\"path\":\"a\",\"extra\":{}0{}}}",
+                        "[".repeat(json::MAX_DEPTH + 1),
+                        "]".repeat(json::MAX_DEPTH + 1)
+                    );
+                    let too_many = format!(
+                        "{{\"path\":\"a\",\"extra\":[{}0]}}",
+                        "0,".repeat(json::MAX_NODES)
+                    );
+                    for body in [oversized, too_deep, too_many] {
+                        let response = HttpClient::new(HttpLimits {
+                            max_request_bytes: json::MAX_INPUT_BYTES + 4096,
+                            ..HttpLimits::default()
+                        })
+                        .unwrap()
+                        .execute(HttpRequest {
+                            method: HttpMethod::Post,
+                            url: &format!("http://{addr}/dwarfsource"),
+                            headers: &[("Content-Type", "application/json")],
+                            body: body.as_bytes(),
+                        })
+                        .await
+                        .unwrap();
+                        assert_eq!(response.status(), 413);
+                    }
+                    // Syntax is validated before schema inspection, including when a
+                    // wrong field type precedes malformed trailing input.
+                    let response = http_request(
+                        HttpMethod::Post,
+                        &format!("http://{addr}/dwarfsource"),
+                        &[("Content-Type", "application/json")],
+                        br#"{"path":false,"private-marker":}"#,
+                    )
                     .await
                     .unwrap();
-                    assert_eq!(response.status(), 413);
-                }
-                // Syntax is validated before schema inspection, including when a
-                // wrong field type precedes malformed trailing input.
-                let response = http_request(
-                    HttpMethod::Post,
-                    &format!("http://{addr}/dwarfsource"),
-                    &[("Content-Type", "application/json")],
-                    br#"{"path":false,"private-marker":}"#,
-                )
-                .await
-                .unwrap();
-                assert_eq!(response.status(), 400);
-                assert!(!response_text(response).await.contains("private-marker"));
-            });
+                    assert_eq!(response.status(), 400);
+                    assert!(!response_text(response).await.contains("private-marker"));
+                },
+                std::time::Duration::from_secs(60),
+            )
+            .expect("test finishes within 60 s");
     }
 
     #[test]
@@ -1995,15 +2066,19 @@ mod tests {
             .enable_all()
             .build()
             .unwrap()
-            .run(async {
-                let (addr, _dir) = setup_server().await;
-                let resp = http_get(format!("http://{addr}/debug/source-roots"))
-                    .await
-                    .unwrap();
-                assert_eq!(resp.status(), 200);
-                let body = json::parse(response_text(resp).await.as_bytes()).unwrap();
-                assert_eq!(field(&body, "roots"), &Value::Array(vec![]));
-            });
+            .run_within(
+                async {
+                    let (addr, _dir) = setup_server().await;
+                    let resp = http_get(format!("http://{addr}/debug/source-roots"))
+                        .await
+                        .unwrap();
+                    assert_eq!(resp.status(), 200);
+                    let body = json::parse(response_text(resp).await.as_bytes()).unwrap();
+                    assert_eq!(field(&body, "roots"), &Value::Array(vec![]));
+                },
+                std::time::Duration::from_secs(60),
+            )
+            .expect("test finishes within 60 s");
     }
 
     #[test]
@@ -2012,53 +2087,57 @@ mod tests {
             .enable_all()
             .build()
             .unwrap()
-            .run(async {
-                use crate::debug_symbols::{load_debug_symbol_config, DebugSymbolResolver};
+            .run_within(
+                async {
+                    use crate::debug_symbols::{load_debug_symbol_config, DebugSymbolResolver};
 
-                let dir = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
-                let sketch_dir = dir.path().join("sketch");
-                fs::create_dir_all(sketch_dir.join("src")).unwrap();
-                let sketch_file = sketch_dir.join("src").join("demo.ino");
-                fs::write(&sketch_file, "void setup() {}").unwrap();
+                    let dir = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
+                    let sketch_dir = dir.path().join("sketch");
+                    fs::create_dir_all(sketch_dir.join("src")).unwrap();
+                    let sketch_file = sketch_dir.join("src").join("demo.ino");
+                    fs::write(&sketch_file, "void setup() {}").unwrap();
 
-                let resolver =
-                    DebugSymbolResolver::new(load_debug_symbol_config(sketch_dir, None, None));
-                let handle: DebugSymbolHandle = Arc::new(RwLock::new(Some(resolver)));
+                    let resolver =
+                        DebugSymbolResolver::new(load_debug_symbol_config(sketch_dir, None, None));
+                    let handle: DebugSymbolHandle = Arc::new(RwLock::new(Some(resolver)));
 
-                let addr = start_server(
-                    dir.path().to_path_buf(),
-                    dir.path().to_path_buf(),
-                    0,
-                    None,
-                    handle.clone(),
-                    None,
-                )
-                .await
-                .unwrap();
-                async_engine::sleep(std::time::Duration::from_millis(50)).await;
-
-                let resp = post_json(
-                    addr,
-                    "/dwarfsource",
-                    path_document("sketchsource/src/demo.ino"),
-                )
-                .await;
-                assert_eq!(resp.status(), 200);
-                let body = response_text(resp).await;
-                assert!(body.contains("void setup()"));
-
-                let resp = http_get(format!("http://{addr}/debug/source-roots"))
+                    let addr = start_server(
+                        dir.path().to_path_buf(),
+                        dir.path().to_path_buf(),
+                        0,
+                        None,
+                        handle.clone(),
+                        None,
+                    )
                     .await
                     .unwrap();
-                let body = json::parse(response_text(resp).await.as_bytes()).unwrap();
-                let Value::Array(roots) = field(&body, "roots") else {
-                    panic!("expected roots array")
-                };
-                assert!(!roots.is_empty());
-                assert!(roots
-                    .iter()
-                    .any(|r| field(r, "prefix") == &Value::String("sketchsource".into())));
-            });
+                    async_engine::sleep(std::time::Duration::from_millis(50)).await;
+
+                    let resp = post_json(
+                        addr,
+                        "/dwarfsource",
+                        path_document("sketchsource/src/demo.ino"),
+                    )
+                    .await;
+                    assert_eq!(resp.status(), 200);
+                    let body = response_text(resp).await;
+                    assert!(body.contains("void setup()"));
+
+                    let resp = http_get(format!("http://{addr}/debug/source-roots"))
+                        .await
+                        .unwrap();
+                    let body = json::parse(response_text(resp).await.as_bytes()).unwrap();
+                    let Value::Array(roots) = field(&body, "roots") else {
+                        panic!("expected roots array")
+                    };
+                    assert!(!roots.is_empty());
+                    assert!(roots
+                        .iter()
+                        .any(|r| field(r, "prefix") == &Value::String("sketchsource".into())));
+                },
+                std::time::Duration::from_secs(60),
+            )
+            .expect("test finishes within 60 s");
     }
 
     #[test]
@@ -2067,41 +2146,45 @@ mod tests {
             .enable_all()
             .build()
             .unwrap()
-            .run(async {
-                use crate::debug_symbols::{load_debug_symbol_config, DebugSymbolResolver};
+            .run_within(
+                async {
+                    use crate::debug_symbols::{load_debug_symbol_config, DebugSymbolResolver};
 
-                let dir = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
-                let serve_dir = dir.path().join("fastled_js");
-                let sketch_dir = dir.path().join("sketch");
-                fs::create_dir_all(sketch_dir.join("src")).unwrap();
-                fs::create_dir_all(&serve_dir).unwrap();
-                fs::write(sketch_dir.join("src").join("demo.ino"), "void loop() {}").unwrap();
+                    let dir = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
+                    let serve_dir = dir.path().join("fastled_js");
+                    let sketch_dir = dir.path().join("sketch");
+                    fs::create_dir_all(sketch_dir.join("src")).unwrap();
+                    fs::create_dir_all(&serve_dir).unwrap();
+                    fs::write(sketch_dir.join("src").join("demo.ino"), "void loop() {}").unwrap();
 
-                let resolver =
-                    DebugSymbolResolver::new(load_debug_symbol_config(sketch_dir, None, None));
-                let handle: DebugSymbolHandle = Arc::new(RwLock::new(Some(resolver)));
+                    let resolver =
+                        DebugSymbolResolver::new(load_debug_symbol_config(sketch_dir, None, None));
+                    let handle: DebugSymbolHandle = Arc::new(RwLock::new(Some(resolver)));
 
-                let addr = start_server(serve_dir.clone(), serve_dir, 0, None, handle, None)
+                    let addr = start_server(serve_dir.clone(), serve_dir, 0, None, handle, None)
+                        .await
+                        .unwrap();
+                    async_engine::sleep(std::time::Duration::from_millis(50)).await;
+
+                    let resp = http_get(format!("http://{addr}/sketchsource/src/demo.ino"))
+                        .await
+                        .unwrap();
+                    assert_eq!(resp.status(), 200);
+                    let ct = header_text(&resp, "content-type");
+                    assert!(ct.contains("text/plain"), "expected text/plain, got {ct}");
+                    assert!(response_text(resp).await.contains("void loop()"));
+
+                    let resp = http_get(format!(
+                        "http://{addr}/.fastled/cache/fl/repo/sketchsource/src/demo.ino"
+                    ))
                     .await
                     .unwrap();
-                async_engine::sleep(std::time::Duration::from_millis(50)).await;
-
-                let resp = http_get(format!("http://{addr}/sketchsource/src/demo.ino"))
-                    .await
-                    .unwrap();
-                assert_eq!(resp.status(), 200);
-                let ct = header_text(&resp, "content-type");
-                assert!(ct.contains("text/plain"), "expected text/plain, got {ct}");
-                assert!(response_text(resp).await.contains("void loop()"));
-
-                let resp = http_get(format!(
-                    "http://{addr}/.fastled/cache/fl/repo/sketchsource/src/demo.ino"
-                ))
-                .await
-                .unwrap();
-                assert_eq!(resp.status(), 200);
-                assert!(response_text(resp).await.contains("void loop()"));
-            });
+                    assert_eq!(resp.status(), 200);
+                    assert!(response_text(resp).await.contains("void loop()"));
+                },
+                std::time::Duration::from_secs(60),
+            )
+            .expect("test finishes within 60 s");
     }
 
     #[test]
@@ -2110,38 +2193,42 @@ mod tests {
             .enable_all()
             .build()
             .unwrap()
-            .run(async {
-                use crate::debug_symbols::{
-                    load_debug_symbol_config, read_debug_symbol_manifest,
-                    write_debug_symbol_manifest, DebugSymbolResolver,
-                };
+            .run_within(
+                async {
+                    use crate::debug_symbols::{
+                        load_debug_symbol_config, read_debug_symbol_manifest,
+                        write_debug_symbol_manifest, DebugSymbolResolver,
+                    };
 
-                let dir = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
-                let serve_dir = dir.path().join("fastled_js");
-                let sketch_dir = dir.path().join("sketch");
-                fs::create_dir_all(sketch_dir.join("src")).unwrap();
-                fs::create_dir_all(&serve_dir).unwrap();
-                fs::write(sketch_dir.join("src").join("demo.ino"), "void setup() {}").unwrap();
+                    let dir = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
+                    let serve_dir = dir.path().join("fastled_js");
+                    let sketch_dir = dir.path().join("sketch");
+                    fs::create_dir_all(sketch_dir.join("src")).unwrap();
+                    fs::create_dir_all(&serve_dir).unwrap();
+                    fs::write(sketch_dir.join("src").join("demo.ino"), "void setup() {}").unwrap();
 
-                let config = load_debug_symbol_config(sketch_dir, None, None);
-                write_debug_symbol_manifest(&serve_dir, &config).unwrap();
-                let loaded = read_debug_symbol_manifest(&serve_dir)
-                    .unwrap()
-                    .expect("manifest should exist");
-                let handle: DebugSymbolHandle =
-                    Arc::new(RwLock::new(Some(DebugSymbolResolver::new(loaded))));
+                    let config = load_debug_symbol_config(sketch_dir, None, None);
+                    write_debug_symbol_manifest(&serve_dir, &config).unwrap();
+                    let loaded = read_debug_symbol_manifest(&serve_dir)
+                        .unwrap()
+                        .expect("manifest should exist");
+                    let handle: DebugSymbolHandle =
+                        Arc::new(RwLock::new(Some(DebugSymbolResolver::new(loaded))));
 
-                let addr = start_server(serve_dir.clone(), serve_dir, 0, None, handle, None)
-                    .await
-                    .unwrap();
-                async_engine::sleep(std::time::Duration::from_millis(50)).await;
+                    let addr = start_server(serve_dir.clone(), serve_dir, 0, None, handle, None)
+                        .await
+                        .unwrap();
+                    async_engine::sleep(std::time::Duration::from_millis(50)).await;
 
-                let resp = http_get(format!("http://{addr}/sketchsource/src/demo.ino"))
-                    .await
-                    .unwrap();
-                assert_eq!(resp.status(), 200);
-                assert!(response_text(resp).await.contains("void setup()"));
-            });
+                    let resp = http_get(format!("http://{addr}/sketchsource/src/demo.ino"))
+                        .await
+                        .unwrap();
+                    assert_eq!(resp.status(), 200);
+                    assert!(response_text(resp).await.contains("void setup()"));
+                },
+                std::time::Duration::from_secs(60),
+            )
+            .expect("test finishes within 60 s");
     }
 
     #[test]
@@ -2150,36 +2237,40 @@ mod tests {
             .enable_all()
             .build()
             .unwrap()
-            .run(async {
-                use crate::debug_symbols::{load_debug_symbol_config, DebugSymbolResolver};
+            .run_within(
+                async {
+                    use crate::debug_symbols::{load_debug_symbol_config, DebugSymbolResolver};
 
-                let dir = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
-                let sketch_dir = dir.path().join("sketch");
-                fs::create_dir_all(&sketch_dir).unwrap();
-                let resolver =
-                    DebugSymbolResolver::new(load_debug_symbol_config(sketch_dir, None, None));
-                let handle: DebugSymbolHandle = Arc::new(RwLock::new(Some(resolver)));
+                    let dir = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
+                    let sketch_dir = dir.path().join("sketch");
+                    fs::create_dir_all(&sketch_dir).unwrap();
+                    let resolver =
+                        DebugSymbolResolver::new(load_debug_symbol_config(sketch_dir, None, None));
+                    let handle: DebugSymbolHandle = Arc::new(RwLock::new(Some(resolver)));
 
-                let addr = start_server(
-                    dir.path().to_path_buf(),
-                    dir.path().to_path_buf(),
-                    0,
-                    None,
-                    handle,
-                    None,
-                )
-                .await
-                .unwrap();
-                async_engine::sleep(std::time::Duration::from_millis(50)).await;
+                    let addr = start_server(
+                        dir.path().to_path_buf(),
+                        dir.path().to_path_buf(),
+                        0,
+                        None,
+                        handle,
+                        None,
+                    )
+                    .await
+                    .unwrap();
+                    async_engine::sleep(std::time::Duration::from_millis(50)).await;
 
-                let resp = post_json(
-                    addr,
-                    "/dwarfsource",
-                    path_document("sketchsource/../escape.txt"),
-                )
-                .await;
-                assert_eq!(resp.status(), 400);
-            });
+                    let resp = post_json(
+                        addr,
+                        "/dwarfsource",
+                        path_document("sketchsource/../escape.txt"),
+                    )
+                    .await;
+                    assert_eq!(resp.status(), 400);
+                },
+                std::time::Duration::from_secs(60),
+            )
+            .expect("test finishes within 60 s");
     }
 
     #[test]
@@ -2200,7 +2291,7 @@ mod tests {
             .enable_all()
             .build()
             .unwrap()
-            .run(async {
+            .run_within(async {
                 let dir = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
                 let handle: DebugSymbolHandle = Arc::new(RwLock::new(None));
                 let addr = start_server(
@@ -2263,6 +2354,7 @@ mod tests {
                 .await;
                 assert!(resp.starts_with("HTTP/1.1 400"), "{resp}");
                 assert!(!resp.contains("invalid JSON payload"), "{resp}");
-            });
+            }, std::time::Duration::from_secs(60))
+            .expect("test finishes within 60 s");
     }
 }

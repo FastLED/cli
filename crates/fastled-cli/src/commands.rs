@@ -211,7 +211,7 @@ pub(crate) fn compile_and_serve(dir: &str, cli: &Cli) -> ExitCode {
         .enable_all()
         .build()
         .expect("failed to create kernel runtime");
-    rt.run(async {
+    crate::unbounded::run(&rt, async {
         // Start the Rust HTTP server (background tokio task).
         let addr = match server::start_server(
             output_dir.clone(),
@@ -236,17 +236,14 @@ pub(crate) fn compile_and_serve(dir: &str, cli: &Cli) -> ExitCode {
         println!("Serving at {url}");
 
         install_sigterm_handler();
-        let mut viewer = match viewer::launch_tauri_viewer_sized(
-            &url,
-            cli.viewer_width,
-            cli.viewer_height,
-        ) {
-            Ok(process) => process,
-            Err(e) => {
-                eprintln!("fastled: Tauri viewer failed: {e:#}");
-                return ExitCode::FAILURE;
-            }
-        };
+        let mut viewer =
+            match viewer::launch_tauri_viewer_sized(&url, cli.viewer_width, cli.viewer_height) {
+                Ok(process) => process,
+                Err(e) => {
+                    eprintln!("fastled: Tauri viewer failed: {e:#}");
+                    return ExitCode::FAILURE;
+                }
+            };
 
         // --- Initial compilation ------------------------------------------------
         // This process stays alive for rebuilds. Keep authoritative startup
@@ -258,8 +255,7 @@ pub(crate) fn compile_and_serve(dir: &str, cli: &Cli) -> ExitCode {
         );
         announce_link_mode(cli, Some(&tx), false);
 
-        let success =
-            compile_for_viewer(cli, &sketch_dir, cli.purge, &tx, &debug_symbols, &viewer);
+        let success = compile_for_viewer(cli, &sketch_dir, cli.purge, &tx, &debug_symbols, &viewer);
         if sigterm_received() {
             println!("\nReceived SIGTERM; shutting down.");
             return ExitCode::from(143);
@@ -285,14 +281,15 @@ pub(crate) fn compile_and_serve(dir: &str, cli: &Cli) -> ExitCode {
         let mut ctrl_c = std::pin::pin!(ctrl_c);
         let mut rebuild_keys = keyboard::RebuildKeys::default();
         let mut watch_exit = ExitCode::SUCCESS;
-        let mut input_tick = match async_engine::PeriodicTimer::new(std::time::Duration::from_millis(100)) {
-            Ok(timer) => timer,
-            Err(error) => {
-                eprintln!("fastled: could not start watch polling: {error}");
-                file_watcher.stop();
-                return ExitCode::FAILURE;
-            }
-        };
+        let mut input_tick =
+            match async_engine::PeriodicTimer::new(std::time::Duration::from_millis(100)) {
+                Ok(timer) => timer,
+                Err(error) => {
+                    eprintln!("fastled: could not start watch polling: {error}");
+                    file_watcher.stop();
+                    return ExitCode::FAILURE;
+                }
+            };
 
         loop {
             // Poll Ctrl+C first so its handler is registered before lazy key
@@ -305,7 +302,8 @@ pub(crate) fn compile_and_serve(dir: &str, cli: &Cli) -> ExitCode {
                         return Poll::Ready(Some(result));
                     }
                     tick.as_mut().poll(context).map(|()| None)
-                }).await
+                })
+                .await
             };
             if sigterm_received() {
                 println!("\nReceived SIGTERM; shutting down.");
@@ -367,7 +365,8 @@ pub(crate) fn compile_and_serve(dir: &str, cli: &Cli) -> ExitCode {
                         }
                     };
                     if manual {
-                        if let Err(error) = dynamic_cache::invalidate_all_persistent_fingerprints() {
+                        if let Err(error) = dynamic_cache::invalidate_all_persistent_fingerprints()
+                        {
                             eprintln!("fastled: persistent fingerprint invalidation failed; falling back to full scans: {error:#}");
                             std::env::remove_var("FASTLED_PERSISTENT_FINGERPRINTS");
                         }
@@ -473,7 +472,7 @@ pub(crate) fn compile_and_test(dir: &str, cli: &Cli) -> ExitCode {
             return test_exit(TestOutcome::Failure);
         }
     };
-    rt.run(async {
+    crate::unbounded::run(&rt, async {
         let test_token = match create_test_capability().await {
             Ok(token) => token,
             Err(error) => {
@@ -520,14 +519,14 @@ pub(crate) fn compile_and_test(dir: &str, cli: &Cli) -> ExitCode {
                 return test_exit(TestOutcome::Failure);
             }
         };
-        let compile_result = match test_mode::run_contained_command(&rt, &mut compile, compile_budget).await
-        {
-            Ok(result) => result,
-            Err(error) => {
-                eprintln!("fastled: test compilation process failed: {error}");
-                return test_exit(TestOutcome::Failure);
-            }
-        };
+        let compile_result =
+            match test_mode::run_contained_command(&rt, &mut compile, compile_budget).await {
+                Ok(result) => result,
+                Err(error) => {
+                    eprintln!("fastled: test compilation process failed: {error}");
+                    return test_exit(TestOutcome::Failure);
+                }
+            };
         let success = matches!(compile_result, test_mode::TimedCommandResult::Exited(0));
         let effective_success = report_build_outcome(&output_dir, &build_tx, success, true);
         if matches!(compile_result, test_mode::TimedCommandResult::Interrupted) {
@@ -549,17 +548,14 @@ pub(crate) fn compile_and_test(dir: &str, cli: &Cli) -> ExitCode {
             eprintln!("fastled: production test interrupted");
             return test_exit(TestOutcome::Interrupted);
         }
-        let mut viewer = match viewer::launch_tauri_test_viewer(
-            &url,
-            cli.viewer_width,
-            cli.viewer_height,
-        ) {
-            Ok(process) => process,
-            Err(error) => {
-                eprintln!("fastled: Tauri test viewer failed: {error:#}");
-                return test_exit(TestOutcome::Failure);
-            }
-        };
+        let mut viewer =
+            match viewer::launch_tauri_test_viewer(&url, cli.viewer_width, cli.viewer_height) {
+                Ok(process) => process,
+                Err(error) => {
+                    eprintln!("fastled: Tauri test viewer failed: {error:#}");
+                    return test_exit(TestOutcome::Failure);
+                }
+            };
 
         let Some(remaining) = plan.total_timeout.checked_sub(started.elapsed()) else {
             eprintln!("fastled: production test timed out while launching the viewer");
@@ -569,15 +565,14 @@ pub(crate) fn compile_and_test(dir: &str, cli: &Cli) -> ExitCode {
         let ready_deadline = async_engine::Deadline::after(plan.ready_timeout);
         let ctrl_c = rt.wait_for_interrupt();
         let mut ctrl_c = std::pin::pin!(ctrl_c);
-        let mut liveness = match async_engine::PeriodicTimer::new(
-            std::time::Duration::from_millis(100),
-        ) {
-            Ok(timer) => timer,
-            Err(error) => {
-                eprintln!("fastled: could not start viewer monitoring: {error}");
-                return test_exit(TestOutcome::Failure);
-            }
-        };
+        let mut liveness =
+            match async_engine::PeriodicTimer::new(std::time::Duration::from_millis(100)) {
+                Ok(timer) => timer,
+                Err(error) => {
+                    eprintln!("fastled: could not start viewer monitoring: {error}");
+                    return test_exit(TestOutcome::Failure);
+                }
+            };
         let mut ready = false;
         let mut page_error = false;
         let mut saved = HashSet::new();
@@ -593,14 +588,22 @@ pub(crate) fn compile_and_test(dir: &str, cli: &Cli) -> ExitCode {
                 liveness: &mut liveness,
                 viewer: &mut test_rx,
                 commands: &mut command_rx,
-            }.next(total_deadline, (!ready).then_some(ready_deadline), !commands_done).await;
+            }
+            .next(
+                total_deadline,
+                (!ready).then_some(ready_deadline),
+                !commands_done,
+            )
+            .await;
             match event {
                 TestWake::TotalTimeout => {
                     eprintln!("fastled: production test exceeded --test-timeout-secs");
                     return test_exit(TestOutcome::TotalTimeout);
                 }
                 TestWake::ReadyTimeout => {
-                    eprintln!("fastled: viewer did not render a canvas before --test-ready-timeout-secs");
+                    eprintln!(
+                        "fastled: viewer did not render a canvas before --test-ready-timeout-secs"
+                    );
                     return test_exit(TestOutcome::ReadyTimeout);
                 }
                 TestWake::Interrupted => {
@@ -617,102 +620,119 @@ pub(crate) fn compile_and_test(dir: &str, cli: &Cli) -> ExitCode {
                         return test_exit(TestOutcome::Failure);
                     }
                 }
-                TestWake::Viewer(event) => {
-                    match event {
-                        Some(server::TestEvent::Ready) => {
-                            if !ready {
-                                ready = true;
-                                if !write_test_log(&mut log_file, "[fastled-test] ready") {
+                TestWake::Viewer(event) => match event {
+                    Some(server::TestEvent::Ready) => {
+                        if !ready {
+                            ready = true;
+                            if !write_test_log(&mut log_file, "[fastled-test] ready") {
+                                return test_exit(TestOutcome::Failure);
+                            }
+                            if !plan.commands.is_empty() {
+                                let Some(command_sender) = command_tx.take() else {
+                                    eprintln!("fastled: command runner was already started");
                                     return test_exit(TestOutcome::Failure);
-                                }
-                                if !plan.commands.is_empty() {
-                                    let Some(command_sender) = command_tx.take() else {
-                                        eprintln!("fastled: command runner was already started");
-                                        return test_exit(TestOutcome::Failure);
-                                    };
-                                    _command_task = Some(async_engine::launch(
-                                        test_mode::run_test_commands(
-                                            plan.commands.clone(),
-                                            NormalizedPath::new(&sketch_dir),
-                                            command_sender,
-                                        ),
-                                    ));
-                                }
+                                };
+                                _command_task =
+                                    Some(async_engine::launch(test_mode::run_test_commands(
+                                        plan.commands.clone(),
+                                        NormalizedPath::new(&sketch_dir),
+                                        command_sender,
+                                    )));
                             }
                         }
-                        Some(server::TestEvent::ViewerLog(line)) => {
-                            page_error |= test_mode::is_viewer_error_line(&line);
-                            if !write_test_log(&mut log_file, &line) {
-                                return test_exit(TestOutcome::Failure);
-                            }
-                        }
-                        Some(server::TestEvent::ScreenshotSaved { name, path }) => {
-                            saved.insert(name);
-                            let marker = format!("[fastled-test] screenshot={}", path.display());
-                            if !write_test_log(&mut log_file, &marker) {
-                                return test_exit(TestOutcome::Failure);
-                            }
-                        }
-                        Some(server::TestEvent::Failure(message)) => {
-                            eprintln!("fastled: {message}");
+                    }
+                    Some(server::TestEvent::ViewerLog(line)) => {
+                        page_error |= test_mode::is_viewer_error_line(&line);
+                        if !write_test_log(&mut log_file, &line) {
                             return test_exit(TestOutcome::Failure);
                         }
-                        Some(server::TestEvent::Done(code)) => {
-                            if !ready || code != 0 || saved.len() != plan.screenshots.len() {
-                                eprintln!(
+                    }
+                    Some(server::TestEvent::ScreenshotSaved { name, path }) => {
+                        saved.insert(name);
+                        let marker = format!("[fastled-test] screenshot={}", path.display());
+                        if !write_test_log(&mut log_file, &marker) {
+                            return test_exit(TestOutcome::Failure);
+                        }
+                    }
+                    Some(server::TestEvent::Failure(message)) => {
+                        eprintln!("fastled: {message}");
+                        return test_exit(TestOutcome::Failure);
+                    }
+                    Some(server::TestEvent::Done(code)) => {
+                        if !ready || code != 0 || saved.len() != plan.screenshots.len() {
+                            eprintln!(
                                     "fastled: viewer test failed (ready={ready}, code {code}, saved {}/{})",
                                     saved.len(),
                                     plan.screenshots.len()
                                 );
-                                return test_exit(TestOutcome::Failure);
-                            }
-                            viewer_done = Some(code);
-                            if commands_done {
-                                return test_exit(if plan.exit_on_error && page_error {
-                                    TestOutcome::PageError
-                                } else { TestOutcome::Success });
-                            }
+                            return test_exit(TestOutcome::Failure);
                         }
-                        None => {
-                            eprintln!("fastled: test event channel closed unexpectedly");
+                        viewer_done = Some(code);
+                        if commands_done {
+                            return test_exit(if plan.exit_on_error && page_error {
+                                TestOutcome::PageError
+                            } else {
+                                TestOutcome::Success
+                            });
+                        }
+                    }
+                    None => {
+                        eprintln!("fastled: test event channel closed unexpectedly");
+                        return test_exit(TestOutcome::Failure);
+                    }
+                },
+                TestWake::Command(command_event) => match command_event {
+                    Some(test_mode::TestCommandEvent::Start { index }) => {
+                        let marker = format!("[fastled-test-cmd {index}] start");
+                        println!("{marker}");
+                        if !write_test_log(&mut log_file, &marker) {
                             return test_exit(TestOutcome::Failure);
                         }
                     }
-                }
-                TestWake::Command(command_event) => {
-                    match command_event {
-                        Some(test_mode::TestCommandEvent::Start { index }) => {
-                            let marker = format!("[fastled-test-cmd {index}] start");
-                            println!("{marker}");
-                            if !write_test_log(&mut log_file, &marker) { return test_exit(TestOutcome::Failure); }
+                    Some(test_mode::TestCommandEvent::Output {
+                        index,
+                        stream,
+                        line,
+                    }) => {
+                        let stream_name = match stream {
+                            test_mode::CommandStream::Stdout => "stdout",
+                            test_mode::CommandStream::Stderr => "stderr",
+                        };
+                        let marker = format!("[fastled-test-cmd {index} {stream_name}] {line}");
+                        match stream {
+                            test_mode::CommandStream::Stdout => println!("{line}"),
+                            test_mode::CommandStream::Stderr => eprintln!("{line}"),
                         }
-                        Some(test_mode::TestCommandEvent::Output { index, stream, line }) => {
-                            let stream_name = match stream { test_mode::CommandStream::Stdout => "stdout", test_mode::CommandStream::Stderr => "stderr" };
-                            let marker = format!("[fastled-test-cmd {index} {stream_name}] {line}");
-                            match stream { test_mode::CommandStream::Stdout => println!("{line}"), test_mode::CommandStream::Stderr => eprintln!("{line}") }
-                            if !write_test_log(&mut log_file, &marker) { return test_exit(TestOutcome::Failure); }
-                        }
-                        Some(test_mode::TestCommandEvent::Exit { index, code }) => {
-                            let marker = format!("[fastled-test-cmd {index}] exit={code}");
-                            println!("{marker}");
-                            if !write_test_log(&mut log_file, &marker) { return test_exit(TestOutcome::Failure); }
-                        }
-                        Some(test_mode::TestCommandEvent::Done(result)) => {
-                            commands_done = true;
-                            if let Err(message) = result {
-                                eprintln!("fastled: {message}");
-                                return test_exit(TestOutcome::Failure);
-                            }
-                            if viewer_done.is_some() {
-                                return test_exit(if plan.exit_on_error && page_error { TestOutcome::PageError } else { TestOutcome::Success });
-                            }
-                        }
-                        None => {
-                            eprintln!("fastled: command task ended without a completion result");
+                        if !write_test_log(&mut log_file, &marker) {
                             return test_exit(TestOutcome::Failure);
                         }
                     }
-                }
+                    Some(test_mode::TestCommandEvent::Exit { index, code }) => {
+                        let marker = format!("[fastled-test-cmd {index}] exit={code}");
+                        println!("{marker}");
+                        if !write_test_log(&mut log_file, &marker) {
+                            return test_exit(TestOutcome::Failure);
+                        }
+                    }
+                    Some(test_mode::TestCommandEvent::Done(result)) => {
+                        commands_done = true;
+                        if let Err(message) = result {
+                            eprintln!("fastled: {message}");
+                            return test_exit(TestOutcome::Failure);
+                        }
+                        if viewer_done.is_some() {
+                            return test_exit(if plan.exit_on_error && page_error {
+                                TestOutcome::PageError
+                            } else {
+                                TestOutcome::Success
+                            });
+                        }
+                    }
+                    None => {
+                        eprintln!("fastled: command task ended without a completion result");
+                        return test_exit(TestOutcome::Failure);
+                    }
+                },
             }
         }
     })
@@ -1009,7 +1029,7 @@ pub(crate) fn serve_directory(
         .enable_all()
         .build()
         .expect("failed to create kernel runtime");
-    rt.run(async {
+    crate::unbounded::run(&rt, async {
         let debug_symbols: server::DebugSymbolHandle = Arc::new(RwLock::new(resolver));
         // `--serve-dir X` names X, so a PTY opened from it starts in X.
         let addr =
@@ -1117,13 +1137,17 @@ mod capability_tests {
             .enable_all()
             .build()
             .unwrap()
-            .run(async {
-                let token = super::create_test_capability().await.unwrap();
-                assert_eq!(token.len(), 64);
-                assert!(token
-                    .bytes()
-                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)));
-            });
+            .run_within(
+                async {
+                    let token = super::create_test_capability().await.unwrap();
+                    assert_eq!(token.len(), 64);
+                    assert!(token
+                        .bytes()
+                        .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)));
+                },
+                std::time::Duration::from_secs(60),
+            )
+            .expect("test finishes within 60 s");
     }
 }
 
@@ -1248,16 +1272,20 @@ mod shutdown_tests {
             .enable_all()
             .build()
             .unwrap();
-        rt.run(async {
-            handle_sigterm(15);
-            let never = std::future::pending::<Result<(), ()>>();
-            let exit = async_engine::timeout(
-                std::time::Duration::from_secs(10),
-                wait_for_shutdown(never, None),
-            )
-            .await;
-            SIGTERM_RECEIVED.store(false, Ordering::Release);
-            assert_eq!(exit.ok(), Some(ExitCode::from(143)));
-        });
+        rt.run_within(
+            async {
+                handle_sigterm(15);
+                let never = std::future::pending::<Result<(), ()>>();
+                let exit = async_engine::timeout(
+                    std::time::Duration::from_secs(10),
+                    wait_for_shutdown(never, None),
+                )
+                .await;
+                SIGTERM_RECEIVED.store(false, Ordering::Release);
+                assert_eq!(exit.ok(), Some(ExitCode::from(143)));
+            },
+            std::time::Duration::from_secs(60),
+        )
+        .expect("test finishes within 60 s");
     }
 }
