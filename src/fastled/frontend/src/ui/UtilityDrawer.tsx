@@ -7,7 +7,7 @@ import {
   engineStore,
   maxLogDockHeight,
 } from '../engine/store.ts';
-import type { JsonInspectorEvent, VideoSettings } from '../engine/types.ts';
+import type { VideoSettings } from '../engine/types.ts';
 import {
   QUALITY_PRESETS,
   matchingQualityPreset,
@@ -19,8 +19,6 @@ import { LogDockPanel } from './LogView.tsx';
 export interface UtilityDrawerProps {
   open: boolean;
   tab: DrawerTab;
-  inspectorEvents: readonly JsonInspectorEvent[];
-  inspectorPaused: boolean;
   /** Adds the Terminal tab; true when FastLED/cli serves the page. */
   terminalAvailable?: boolean;
   /** Receives the terminal tab's panel, which the terminal is moved into. */
@@ -92,8 +90,6 @@ function DrawerResizer({ height }: { height: number }) {
 export function UtilityDrawer({
   open,
   tab,
-  inspectorEvents,
-  inspectorPaused,
   terminalAvailable = false,
   terminalHostRef,
   onTabChange,
@@ -104,7 +100,23 @@ export function UtilityDrawer({
   const tablistRef = useRef<HTMLDivElement | null>(null);
   const height = useSyncExternalStore(engineStore.subscribeLogView, getDockHeight);
   const serialCount = useSyncExternalStore(engineStore.subscribeConsole, getSerialCount);
+  const { events: inspectorEvents, paused: inspectorPaused } = useSyncExternalStore(
+    engineStore.subscribeInspector,
+    engineStore.getInspector,
+  );
   const showInspector = open && tab === 'inspector';
+  useEffect(() => {
+    if (showInspector) {
+      tablistRef.current?.querySelector<HTMLElement>('#fl-tab-inspector')?.focus();
+    }
+  }, [showInspector]);
+
+  const closeDrawer = () => {
+    onClose();
+    if (showInspector) {
+      document.getElementById('fl-ui-events')?.focus();
+    }
+  };
 
   const filteredEvents = useMemo(() => {
     const needle = filter.trim().toLowerCase();
@@ -128,7 +140,32 @@ export function UtilityDrawer({
   }
 
   return (
-    <section className="fl-drawer" aria-label="Developer utilities" style={{ height }}>
+    <section
+      className="fl-drawer"
+      aria-label="Developer utilities"
+      style={{ height }}
+      onKeyDown={(event) => {
+        // Keep the inspector keyboard loop local: the sketch and terminal
+        // still own their keys when focus moves outside the inspector.
+        if (!showInspector || event.defaultPrevented || event.nativeEvent.isComposing) {
+          return;
+        }
+        if (event.key === 'Escape') {
+          event.preventDefault();
+          closeDrawer();
+        } else if (event.key === 'Tab') {
+          const stops = event.currentTarget.querySelectorAll<HTMLElement>(
+            '[tabindex="0"], button:not([tabindex="-1"]):enabled, input:enabled',
+          );
+          const first = stops[0];
+          const last = stops[stops.length - 1];
+          if (first && last && event.target === (event.shiftKey ? first : last)) {
+            event.preventDefault();
+            (event.shiftKey ? last : first).focus();
+          }
+        }
+      }}
+    >
       <DrawerResizer height={height} />
       <div className="fl-drawer-header">
         <div
@@ -221,7 +258,7 @@ export function UtilityDrawer({
             type="button"
             className="fl-btn icon-only"
             aria-label="Close utility drawer"
-            onClick={onClose}
+            onClick={closeDrawer}
           >
             <CloseIcon />
           </button>
@@ -255,6 +292,7 @@ export function UtilityDrawer({
           className="fl-drawer-body"
           ref={bodyRef}
           role="tabpanel"
+          tabIndex={0}
           aria-labelledby="fl-tab-inspector"
         >
           <div className="fl-inspector-list">
