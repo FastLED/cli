@@ -232,6 +232,20 @@ def _wait_for_console(page: Any, text: str) -> None:
     )
 
 
+def test_video_dialog_wraps_focus_and_returns_to_opener(running: Any) -> None:
+    opener = running.get_by_role("button", name="Video", exact=True)
+    opener.press("Enter")
+    close = running.get_by_role("button", name="Close video settings")
+    apply = running.locator("#video-settings-apply")
+    close.press("Shift+Tab")
+    assert apply.evaluate("button => button === document.activeElement")
+    apply.press("Tab")
+    assert close.evaluate("button => button === document.activeElement")
+    running.keyboard.press("Escape")
+    running.locator("#video-settings-popup").wait_for(state="hidden")
+    assert opener.evaluate("button => button === document.activeElement")
+
+
 def test_cli_host_offers_the_terminal(running: Any) -> None:
     assert running.get_by_role("button", name="Terminal").count() > 0
 
