@@ -153,6 +153,8 @@ def app_url(tmp_path_factory: Any) -> Any:
         "--alias:@fastled/gfx/core=./vendor/gfx/core.mjs",
     )
     _bundle(esbuild, "app.ts", root / "index.js", *script_flags)
+    _bundle(esbuild, "src/engine/graphicsGfx.ts", root / "gfx.js", *script_flags)
+    (root / "gfx.html").write_text("<!doctype html>", encoding="utf-8")
     _bundle(
         esbuild,
         "modules/core/fastled_background_worker.ts",
@@ -318,3 +320,35 @@ def test_level_meter_falls_to_zero_during_silence(running: Any) -> None:
         "document.querySelector('.fl-audio-meter-fill').style.width === '0%'",
         timeout=5_000,
     )
+
+
+def test_gfx_sizes_leds_to_closest_pair_across_strips(
+    browser: Any, app_url: str
+) -> None:
+    page = browser.new_page()
+    try:
+        page.goto(app_url.replace("index.html", "gfx.html"))
+        sizes = page.evaluate("""
+            async () => {
+              const { GraphicsManagerGfx } = await import('./gfx.js');
+              const canvas = document.createElement('canvas');
+              const gfx = new GraphicsManagerGfx({ canvas, paneSize: 800 });
+              try {
+                const strip = { x: [0, 100], y: [0, 0] };
+                gfx.updateScreenMap({ 0: strip, 1: { x: [1], y: [0] } });
+                gfx.updateCanvas([
+                  { strip_id: 0, pixel_data: new Uint8Array(6).fill(255) },
+                  { strip_id: 1, pixel_data: new Uint8Array(3).fill(255) },
+                ]);
+                const first = gfx.core.getDiameter();
+                gfx.updateScreenMap({ 0: { ...strip, diameter: 0.5 } });
+                return [first, gfx.core.getDiameter()];
+              } finally {
+                gfx.dispose();
+              }
+            }
+        """)
+        # The fitted width is 95% of 800 px across 100 layout units.
+        assert sizes == pytest.approx([7.6, 3.8])
+    finally:
+        page.close()
