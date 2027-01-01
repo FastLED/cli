@@ -40,8 +40,8 @@ impl<F: Future<Output = std::io::Result<()>>> TestEventSources<'_, F> {
             readiness_deadline.unwrap_or(total_deadline)
         ));
         let mut tick = std::pin::pin!(self.liveness.tick());
-        let mut viewer = std::pin::pin!(self.viewer.recv());
-        let mut command = std::pin::pin!(self.commands.recv());
+        let mut viewer = std::pin::pin!(crate::unbounded::recv_unbounded(self.viewer));
+        let mut command = std::pin::pin!(crate::unbounded::recv(self.commands));
         poll_fn(|context| {
             if total.as_mut().poll(context).is_ready() {
                 return Poll::Ready(TestWake::TotalTimeout);
@@ -80,43 +80,50 @@ mod tests {
             .enable_all()
             .build()
             .unwrap()
-            .run(async {
-                for expected in ["total", "ready", "interrupt"] {
-                    let (viewer_tx, mut viewer) = async_engine::unbounded_channel();
-                    viewer_tx.send(TestEvent::Ready).unwrap();
-                    let (command_tx, mut commands) = async_engine::channel(1);
-                    command_tx
-                        .send(TestCommandEvent::Start { index: 0 })
-                        .await
-                        .unwrap();
-                    let mut liveness = PeriodicTimer::new(Duration::from_secs(1)).unwrap();
-                    let mut interrupt = std::pin::pin!(std::future::ready(Ok(())));
-                    let total = Deadline::after(if expected == "total" {
-                        Duration::ZERO
-                    } else {
-                        Duration::from_secs(1)
-                    });
-                    let readiness =
-                        (expected != "interrupt").then(|| Deadline::after(Duration::ZERO));
-                    // Let the timer driver advance past its scheduling
-                    // granularity so these timers really are ready on poll.
-                    async_engine::sleep(Duration::from_millis(5)).await;
-                    let event = TestEventSources {
-                        interrupt: interrupt.as_mut(),
-                        liveness: &mut liveness,
-                        viewer: &mut viewer,
-                        commands: &mut commands,
+            .run_within(
+                async {
+                    for expected in ["total", "ready", "interrupt"] {
+                        let (viewer_tx, mut viewer) = async_engine::unbounded_channel();
+                        viewer_tx.send(TestEvent::Ready).unwrap();
+                        let (command_tx, mut commands) = async_engine::channel(1);
+                        command_tx
+                            .send_within(
+                                TestCommandEvent::Start { index: 0 },
+                                std::time::Duration::from_secs(60),
+                            )
+                            .await
+                            .unwrap();
+                        let mut liveness = PeriodicTimer::new(Duration::from_secs(1)).unwrap();
+                        let mut interrupt = std::pin::pin!(std::future::ready(Ok(())));
+                        let total = Deadline::after(if expected == "total" {
+                            Duration::ZERO
+                        } else {
+                            Duration::from_secs(1)
+                        });
+                        let readiness =
+                            (expected != "interrupt").then(|| Deadline::after(Duration::ZERO));
+                        // Let the timer driver advance past its scheduling
+                        // granularity so these timers really are ready on poll.
+                        async_engine::sleep(Duration::from_millis(5)).await;
+                        let event = TestEventSources {
+                            interrupt: interrupt.as_mut(),
+                            liveness: &mut liveness,
+                            viewer: &mut viewer,
+                            commands: &mut commands,
+                        }
+                        .next(total, readiness, true)
+                        .await;
+                        assert!(matches!(
+                            (expected, event),
+                            ("total", TestWake::TotalTimeout)
+                                | ("ready", TestWake::ReadyTimeout)
+                                | ("interrupt", TestWake::Interrupted)
+                        ));
                     }
-                    .next(total, readiness, true)
-                    .await;
-                    assert!(matches!(
-                        (expected, event),
-                        ("total", TestWake::TotalTimeout)
-                            | ("ready", TestWake::ReadyTimeout)
-                            | ("interrupt", TestWake::Interrupted)
-                    ));
-                }
-            });
+                },
+                std::time::Duration::from_secs(60),
+            )
+            .expect("test finishes within 60 s");
     }
 
     #[test]
@@ -125,37 +132,44 @@ mod tests {
             .enable_all()
             .build()
             .unwrap()
-            .run(async {
-                let (viewer_tx, mut viewer) = async_engine::unbounded_channel();
-                viewer_tx.send(TestEvent::Ready).unwrap();
-                let (command_tx, mut commands) = async_engine::channel(1);
-                command_tx
-                    .send(TestCommandEvent::Start { index: 7 })
-                    .await
-                    .unwrap();
-                let mut liveness = PeriodicTimer::new(Duration::from_secs(1)).unwrap();
-                async_engine::sleep(Duration::from_millis(5)).await;
-                let mut interrupt = std::pin::pin!(std::future::pending());
-                let mut sources = TestEventSources {
-                    interrupt: interrupt.as_mut(),
-                    liveness: &mut liveness,
-                    viewer: &mut viewer,
-                    commands: &mut commands,
-                };
-                let total = Deadline::after(Duration::from_secs(1));
-                assert!(matches!(
-                    sources.next(total, None, true).await,
-                    TestWake::Liveness
-                ));
-                assert!(matches!(
-                    sources.next(total, None, true).await,
-                    TestWake::Viewer(Some(TestEvent::Ready))
-                ));
-                assert!(matches!(
-                    sources.next(total, None, true).await,
-                    TestWake::Command(Some(TestCommandEvent::Start { index: 7 }))
-                ));
-            });
+            .run_within(
+                async {
+                    let (viewer_tx, mut viewer) = async_engine::unbounded_channel();
+                    viewer_tx.send(TestEvent::Ready).unwrap();
+                    let (command_tx, mut commands) = async_engine::channel(1);
+                    command_tx
+                        .send_within(
+                            TestCommandEvent::Start { index: 7 },
+                            std::time::Duration::from_secs(60),
+                        )
+                        .await
+                        .unwrap();
+                    let mut liveness = PeriodicTimer::new(Duration::from_secs(1)).unwrap();
+                    async_engine::sleep(Duration::from_millis(5)).await;
+                    let mut interrupt = std::pin::pin!(std::future::pending());
+                    let mut sources = TestEventSources {
+                        interrupt: interrupt.as_mut(),
+                        liveness: &mut liveness,
+                        viewer: &mut viewer,
+                        commands: &mut commands,
+                    };
+                    let total = Deadline::after(Duration::from_secs(1));
+                    assert!(matches!(
+                        sources.next(total, None, true).await,
+                        TestWake::Liveness
+                    ));
+                    assert!(matches!(
+                        sources.next(total, None, true).await,
+                        TestWake::Viewer(Some(TestEvent::Ready))
+                    ));
+                    assert!(matches!(
+                        sources.next(total, None, true).await,
+                        TestWake::Command(Some(TestCommandEvent::Start { index: 7 }))
+                    ));
+                },
+                std::time::Duration::from_secs(60),
+            )
+            .expect("test finishes within 60 s");
     }
 
     #[test]
@@ -164,33 +178,40 @@ mod tests {
             .enable_all()
             .build()
             .unwrap()
-            .run(async {
-                let (_viewer_tx, mut viewer) = async_engine::unbounded_channel();
-                let (command_tx, mut commands) = async_engine::channel(1);
-                command_tx
-                    .send(TestCommandEvent::Start { index: 3 })
+            .run_within(
+                async {
+                    let (_viewer_tx, mut viewer) = async_engine::unbounded_channel();
+                    let (command_tx, mut commands) = async_engine::channel(1);
+                    command_tx
+                        .send_within(
+                            TestCommandEvent::Start { index: 3 },
+                            std::time::Duration::from_secs(60),
+                        )
+                        .await
+                        .unwrap();
+                    let mut liveness = PeriodicTimer::new(Duration::from_secs(1)).unwrap();
+                    liveness.tick().await;
+                    let mut interrupt = std::pin::pin!(std::future::pending());
+                    let mut sources = TestEventSources {
+                        interrupt: interrupt.as_mut(),
+                        liveness: &mut liveness,
+                        viewer: &mut viewer,
+                        commands: &mut commands,
+                    };
+                    let total = Deadline::after(Duration::from_secs(1));
+                    assert!(async_engine::timeout(
+                        Duration::from_millis(5),
+                        sources.next(total, None, false)
+                    )
                     .await
-                    .unwrap();
-                let mut liveness = PeriodicTimer::new(Duration::from_secs(1)).unwrap();
-                liveness.tick().await;
-                let mut interrupt = std::pin::pin!(std::future::pending());
-                let mut sources = TestEventSources {
-                    interrupt: interrupt.as_mut(),
-                    liveness: &mut liveness,
-                    viewer: &mut viewer,
-                    commands: &mut commands,
-                };
-                let total = Deadline::after(Duration::from_secs(1));
-                assert!(async_engine::timeout(
-                    Duration::from_millis(5),
-                    sources.next(total, None, false)
-                )
-                .await
-                .is_err());
-                assert!(matches!(
-                    sources.next(total, None, true).await,
-                    TestWake::Command(Some(TestCommandEvent::Start { index: 3 }))
-                ));
-            });
+                    .is_err());
+                    assert!(matches!(
+                        sources.next(total, None, true).await,
+                        TestWake::Command(Some(TestCommandEvent::Start { index: 3 }))
+                    ));
+                },
+                std::time::Duration::from_secs(60),
+            )
+            .expect("test finishes within 60 s");
     }
 }

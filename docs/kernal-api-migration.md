@@ -1202,3 +1202,15 @@ faster (15.5 s vs 12.1 s, with 8 remaining branch misses), and incremental
 rebuilds are the same (about 1.5 s). **No build-speed improvement is
 claimed.** The gain is ownership and a smaller direct dependency surface; the
 backends remain transitive through kernal-api.
+
+## Registry upgrade: 0.1.19 -> 0.1.50
+
+Both `kernal-api` requirements move together to `=0.1.50`, which requires
+`serde =1.0.230`; `serde` 1.0.229, named by the previous lockfile, is yanked.
+
+kernal-api 0.1.36 deprecates its unbounded waits and makes
+`Sender::blocking_send` take a timeout. Tests use the bounded forms with 60
+seconds. Product code keeps the behaviour it had: its unbounded waits go through
+`crates/fastled-cli/src/unbounded.rs` (the viewer binary has one local allow for
+its window loop). Giving any of them a deadline is a product decision and is not
+part of this upgrade.

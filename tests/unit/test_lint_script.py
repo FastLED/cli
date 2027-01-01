@@ -148,19 +148,29 @@ def test_python_stages_precede_the_rust_stages(tmp_path: Path) -> None:
     "workflow",
     [
         "linux-arm-lint.yml",
-        "macos-arm-lint.yml",
-        "macos-x86-lint.yml",
-        "windows-x86-lint.yml",
     ],
 )
-def test_native_lint_without_dylint_runs_on_unlabelled_pr(workflow: str) -> None:
+def test_linux_arm_lint_never_runs_on_ordinary_pr_or_push(workflow: str) -> None:
     source = (REPO_ROOT / ".github" / "workflows" / workflow).read_text(
         encoding="utf-8"
     )
-    assert "pull_request:" in source
-    assert "uses: ./.github/workflows/_lint.yml" in source
-    assert "run-dylint: true" not in source
-    assert "contains(github.event.pull_request.labels.*.name, 'ci-full')" not in source
+    assert (
+        "    if: github.event_name == 'workflow_dispatch' || "
+        "(github.event_name == 'pull_request' && "
+        "contains(github.event.pull_request.labels.*.name, 'ci-full'))\n"
+    ) in source
+
+
+def test_linux_x86_job_lints_every_declared_target() -> None:
+    """The one Linux job replaces the native ones, so it may not narrow targets."""
+    lint = (REPO_ROOT / ".github" / "workflows" / "_lint.yml").read_text(
+        encoding="utf-8"
+    )
+    policy = (REPO_ROOT / "ci-attestations.yml").read_text(encoding="utf-8")
+    assert "run: env -u RUSTUP_TOOLCHAIN soldr lint\n" in lint
+    assert "run: [soldr, lint]\n" in policy
+    for text in (lint, policy):
+        assert "--host-only" not in text
 
 
 def test_only_linux_x86_runs_unified_dylint() -> None:
