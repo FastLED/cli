@@ -32,7 +32,7 @@ apt-get "${opts[@]}" update -qq
 apt-cache "${opts[@]}" depends --recurse --no-recommends --no-suggests --no-conflicts \
   --no-breaks --no-replaces --no-enhances \
   libgtk-3-dev libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev |
-  grep -E '^[a-z0-9][^ ]*-dev(:[a-z0-9]+)?$' | sort -u >"$work/packages"
+  grep -E '^[a-z0-9][^ ]*-(multi)?dev(:[a-z0-9]+)?$' | sort -u >"$work/packages"
 # gdk-pixbuf's .pc file requires shared-mime-info's, which is not a -dev package.
 echo shared-mime-info >>"$work/packages"
 (cd "$work/debs" && xargs apt-get "${opts[@]}" download -qq <"$work/packages")
