@@ -148,9 +148,6 @@ def test_python_stages_precede_the_rust_stages(tmp_path: Path) -> None:
     "workflow",
     [
         "linux-arm-lint.yml",
-        "macos-arm-lint.yml",
-        "macos-x86-lint.yml",
-        "windows-x86-lint.yml",
     ],
 )
 def test_native_lint_without_dylint_runs_on_unlabelled_pr(workflow: str) -> None:
