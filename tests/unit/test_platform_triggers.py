@@ -19,9 +19,9 @@ NATIVE = sorted(
 
 def _triggers(name: str) -> set[str]:
     text = (WORKFLOWS / name).read_text(encoding="utf-8")
-    block = re.search(r"^on:\n((?:(?:[ #].*)?\n)+)", text, re.M)
+    block = re.search(r"^on:\n((?:(?:[ #].*)?\n)+)", text, re.MULTILINE)
     assert block, name
-    return set(re.findall(r"^  ([a-z_]+):", block.group(1), re.M))
+    return set(re.findall(r"^  ([a-z_]+):", block.group(1), re.MULTILINE))
 
 
 @pytest.mark.parametrize("name", NATIVE)
@@ -43,7 +43,7 @@ def test_nightly_dispatches_the_manifest_and_files_an_issue() -> None:
 
 def test_vscode_pull_request_matrix_is_linux_only() -> None:
     text = (WORKFLOWS / "vscode-extension.yml").read_text(encoding="utf-8")
-    fallback = re.search(r"\|\|\s*'(\[.*?\])'\) }}", text, re.S)
+    fallback = re.search(r"\|\|\s*'(\[.*?\])'\) }}", text, re.DOTALL)
     assert fallback
     assert "linux-x64" in fallback.group(1)
     assert "win32" not in fallback.group(1)
