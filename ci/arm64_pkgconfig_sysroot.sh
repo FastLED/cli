@@ -39,3 +39,9 @@ echo shared-mime-info >>"$work/packages"
 for deb in "$work"/debs/*.deb; do
   dpkg-deb -x "$deb" "$root/sysroot"
 done
+
+# Fail here, with pkg-config's own message, and not later inside a build script.
+libdir=$root/sysroot/usr
+PKG_CONFIG_LIBDIR="$libdir/lib/aarch64-linux-gnu/pkgconfig:$libdir/lib/pkgconfig:$libdir/share/pkgconfig" \
+  pkg-config --print-errors --cflags --libs gtk+-3.0 webkit2gtk-4.1 javascriptcoregtk-4.1 \
+  libsoup-3.0 ayatana-appindicator3-0.1 librsvg-2.0 >/dev/null
