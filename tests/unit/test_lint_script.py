@@ -150,7 +150,7 @@ def test_python_stages_precede_the_rust_stages(tmp_path: Path) -> None:
         "linux-arm-lint.yml",
     ],
 )
-def test_native_lint_never_runs_on_ordinary_pr_or_push(workflow: str) -> None:
+def test_linux_arm_lint_never_runs_on_ordinary_pr_or_push(workflow: str) -> None:
     source = (REPO_ROOT / ".github" / "workflows" / workflow).read_text(
         encoding="utf-8"
     )
