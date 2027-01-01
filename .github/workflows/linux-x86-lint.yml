@@ -80,7 +80,7 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ github.token }}
         run: >-
-          uvx --from git+https://github.com/forge-ci/ci.yml@f8fc3b6771d6fb9ca5444d86e7a88ef04a3057b7
+          uvx --from git+https://github.com/forge-ci/ci.yml@0be03ae22910d4dbcae02a4211e305dc239fb508
           ci-lint local-gate verify --repo . --trust --github-output
 
   call:
