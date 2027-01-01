@@ -61,6 +61,17 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y -qq libgtk-3-dev libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev
 
+      # Plain `soldr lint` also runs Clippy for aarch64 Linux, whose GTK/WebKit
+      # -sys crates ask pkg-config for arm64 libraries.
+      - name: Fetch arm64 pkg-config files (Linux arm64 cross lint)
+        if: inputs.run-dylint
+        run: |
+          ci/arm64_pkgconfig_sysroot.sh "$RUNNER_TEMP/arm64"
+          root="$RUNNER_TEMP/arm64/sysroot"
+          # LIBDIR, target-scoped: soldr sets the unscoped PKG_CONFIG_LIBDIR
+          # (its cross sysroot) and its own PKG_CONFIG_PATH_<triple>.
+          echo "PKG_CONFIG_LIBDIR_aarch64_unknown_linux_gnu=$root/usr/lib/aarch64-linux-gnu/pkgconfig:$root/usr/lib/pkgconfig:$root/usr/share/pkgconfig" >> "$GITHUB_ENV"
+
       - uses: forge-ci/setup-soldr@v0
         id: soldr
         env:
@@ -96,9 +107,10 @@ jobs:
         if: inputs.run-dylint
         run: env -u RUSTUP_TOOLCHAIN soldr dylint prepare
 
-      - name: Lint with Dylint
+      # Every target in [workspace.metadata.soldr].targets, plus the Python checks.
+      - name: Lint (all targets)
         if: inputs.run-dylint
-        run: env -u RUSTUP_TOOLCHAIN soldr lint rust --host-only --check
+        run: env -u RUSTUP_TOOLCHAIN soldr lint
       - name: Lint without Dylint
         if: ${{ !inputs.run-dylint }}
         run: ./lint --skip-dylint

@@ -53,12 +53,6 @@ def test_platform_workflows_have_normalized_tiers():
                 "!contains(github.event.pull_request.labels.*.name, 'ci-full')"
                 in workflow
             )
-        elif path.name.endswith("-lint.yml"):
-            # Native Dylint runs on every ordinary PR for all lint platforms
-            # (#274), so lint workflows carry no tier gate at all.
-            assert "    if: " not in workflow, path.name
-            assert "'ci-full'" not in workflow, path.name
-            assert "'ci-test'" not in workflow, path.name
         else:
             assert (
                 "    if: github.event_name == 'workflow_dispatch'" in workflow
