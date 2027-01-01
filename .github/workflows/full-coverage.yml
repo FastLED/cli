@@ -3,6 +3,9 @@ name: Full CI Coverage
 on:
   pull_request:
     types: [opened, synchronize, reopened, labeled, unlabeled]
+  schedule:
+    # Nightly: dispatch every platform workflow on main and require them all.
+    - cron: "17 9 * * *"
   workflow_dispatch:
     inputs:
       candidate_sha:
@@ -15,17 +18,46 @@ permissions:
   contents: read
 
 jobs:
+  nightly-dispatch:
+    if: github.event_name == 'schedule'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      actions: write
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - name: Dispatch every platform workflow at this SHA
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python -c 'import json; print(*json.load(open("ci/full_coverage.json"))["workflows"], sep="\n")' > workflows.txt
+          while read -r workflow; do
+            gh workflow run "$workflow" --ref "$GITHUB_REF_NAME" -f candidate_sha="$GITHUB_SHA"
+          done < workflows.txt
+
+  vscode:
+    if: github.event_name == 'schedule'
+    uses: ./.github/workflows/vscode-extension.yml
+    with:
+      release_build: true
+
   full-coverage:
-    if: github.event_name == 'workflow_dispatch' || contains(github.event.pull_request.labels.*.name, 'ci-full')
+    needs: [nightly-dispatch]
+    if: >-
+      !cancelled() &&
+      (github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'schedule' && needs.nightly-dispatch.result == 'success') ||
+      contains(github.event.pull_request.labels.*.name, 'ci-full'))
     runs-on: ubuntu-24.04
     timeout-minutes: 95
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.candidate_sha || github.event.pull_request.head.sha }}
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.candidate_sha || github.event.pull_request.head.sha || github.sha }}
       - name: Verify requested SHA
         env:
-          EXPECTED_SHA: ${{ github.event_name == 'workflow_dispatch' && inputs.candidate_sha || github.event.pull_request.head.sha }}
+          EXPECTED_SHA: ${{ github.event_name == 'workflow_dispatch' && inputs.candidate_sha || github.event.pull_request.head.sha || github.sha }}
         run: |
           [[ "$EXPECTED_SHA" =~ ^[0-9a-f]{40}$ ]]
           if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
@@ -35,14 +67,15 @@ jobs:
       - name: Require every full platform job on this SHA
         env:
           GH_TOKEN: ${{ github.token }}
-          COVERAGE_SHA: ${{ github.event_name == 'workflow_dispatch' && inputs.candidate_sha || github.event.pull_request.head.sha }}
-          COVERAGE_EVENT: ${{ github.event_name }}
+          COVERAGE_SHA: ${{ github.event_name == 'workflow_dispatch' && inputs.candidate_sha || github.event.pull_request.head.sha || github.sha }}
+          COVERAGE_EVENT: ${{ github.event_name == 'pull_request' && 'pull_request' || 'workflow_dispatch' }}
+          FRESH: ${{ github.event_name == 'schedule' && '--fresh' || '' }}
         run: |
           python ci/check_full_coverage.py \
             --sha "$COVERAGE_SHA" \
             --event "$COVERAGE_EVENT" \
             --coverage-run-id "$GITHUB_RUN_ID" \
-            --report full-coverage.json
+            --report full-coverage.json $FRESH
       - name: Upload coverage report
         if: always()
         uses: actions/upload-artifact@v4
@@ -50,3 +83,28 @@ jobs:
           name: full-coverage-${{ github.run_id }}
           path: full-coverage.json
           if-no-files-found: error
+
+  nightly-failure:
+    needs: [nightly-dispatch, full-coverage, vscode]
+    if: >-
+      always() && github.event_name == 'schedule' &&
+      (contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled'))
+    runs-on: ubuntu-24.04
+    permissions:
+      issues: write
+    steps:
+      - name: File or update the nightly failure issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          title="Nightly platform coverage failed"
+          number=$(gh issue list --state open --search "in:title \"$title\"" --json number,title \
+            --jq "map(select(.title == \"$title\")) | .[0].number // empty")
+          body="The nightly run for $GITHUB_SHA failed: $RUN_URL"
+          if [[ -n "$number" ]]; then
+            gh issue comment "$number" --body "$body"
+          else
+            gh issue create --title "$title" --body "$body"
+          fi

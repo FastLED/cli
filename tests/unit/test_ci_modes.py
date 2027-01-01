@@ -37,6 +37,9 @@ def test_platform_workflows_have_normalized_tiers():
             continue
         seen.add(path.name)
         workflow = path.read_text()
+        if not path.name.startswith("linux-"):
+            # Covered by test_platform_triggers.py: dispatch only.
+            continue
         assert "  pull_request:" in workflow, path.name
         assert (
             "types: [opened, synchronize, reopened, labeled, unlabeled]" in workflow
@@ -68,10 +71,10 @@ def test_platform_workflows_have_normalized_tiers():
     assert len(seen) == 29
 
 
-def test_vscode_matrix_only_runs_for_full_pr_or_tag_release():
+def test_vscode_matrix_only_runs_for_full_pr_or_release_build():
     workflow = (WORKFLOWS / "vscode-extension.yml").read_text()
     assert "release_build:" in workflow
-    assert workflow.count("inputs.release_build") == 2
+    assert workflow.count("if: inputs.release_build || ") == 2
     assert workflow.count("'ci-full'") == 2
     release = (WORKFLOWS / "vscode-extension-release.yml").read_text()
     assert "release_build: true" in release
@@ -250,20 +253,6 @@ def test_windows_arm_tests_select_soldr_with_embedded_daemon():
     setup = build.split("- uses: zackees/setup-soldr@v0 ", 1)[1]
     setup = setup.split("      - name: Build fastled CLI binary", 1)[0]
     assert "version:" not in setup
-
-
-def test_windows_arm_targeted_label_runs_only_its_two_test_workflows():
-    selected = {"windows-arm-unit-test.yml", "windows-arm-integration-test.yml"}
-    for path in WORKFLOWS.glob("*.yml"):
-        workflow = path.read_text()
-        if path.name in selected:
-            assert "'ci-test:windows-arm'" in workflow, path.name
-            assert "'ci-full'" in workflow, path.name
-            assert (
-                "types: [opened, synchronize, reopened, labeled, unlabeled]" in workflow
-            )
-        else:
-            assert "'ci-test:windows-arm'" not in workflow, path.name
 
 
 def test_full_coverage_manifest_and_fail_closed_results():

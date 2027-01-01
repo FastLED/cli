@@ -147,6 +147,11 @@ def main():
     parser.add_argument("--coverage-run-id", type=int, required=True)
     parser.add_argument("--report", type=Path, required=True)
     parser.add_argument("--timeout-seconds", type=int, default=5400)
+    parser.add_argument(
+        "--fresh",
+        action="store_true",
+        help="ignore platform runs older than this coverage run (nightly)",
+    )
     args = parser.parse_args()
     if len(args.sha) != 40 or any(c not in "0123456789abcdef" for c in args.sha):
         parser.error("--sha must be a lowercase 40-character commit SHA")
@@ -166,6 +171,16 @@ def main():
     for platform, checks in manifest["platform_tests"].items():
         if any(not check["workflow"].startswith(platform + "-") for check in checks):
             parser.error("coverage manifest maps a platform to another platform's test")
+    workflows = manifest["workflows"]
+    platform_tests = manifest["platform_tests"]
+    if args.event == "pull_request":
+        # macOS and Windows never run for a pull request, whatever its labels.
+        workflows = [name for name in workflows if name.startswith("linux-")]
+        platform_tests = {
+            platform: checks
+            for platform, checks in platform_tests.items()
+            if platform.startswith("linux-")
+        }
     own_run = api(f"repos/{repo}/actions/runs/{args.coverage_run_id}")
     if own_run["head_sha"] != args.sha:
         parser.error("coverage workflow itself is not running on the requested SHA")
@@ -173,19 +188,19 @@ def main():
     # started earlier for the same immutable candidate SHA.
     earliest = (
         parse_time(own_run["created_at"]) - dt.timedelta(minutes=2)
-        if args.event == "pull_request"
+        if args.event == "pull_request" or args.fresh
         else dt.datetime.min.replace(tzinfo=UTC)
     )
     deadline = time.monotonic() + args.timeout_seconds
     while True:
-        report = collect(repo, args.sha, args.event, earliest, manifest["workflows"])
-        gaps = test_execution_gaps(report, manifest["platform_tests"])
+        report = collect(repo, args.sha, args.event, earliest, workflows)
+        gaps = test_execution_gaps(report, platform_tests)
         payload = {
             "schema_version": 2,
             "sha": args.sha,
             "event": args.event,
-            "manifest": manifest["workflows"],
-            "platform_tests": manifest["platform_tests"],
+            "manifest": workflows,
+            "platform_tests": platform_tests,
             "test_execution_gaps": gaps,
             "cells": report,
         }

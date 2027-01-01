@@ -20,13 +20,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - { target: win32-x64, runner: windows-2025 }
-          - { target: win32-arm64, runner: windows-11-arm }
-          - { target: linux-x64, runner: ubuntu-24.04 }
-          - { target: linux-arm64, runner: ubuntu-24.04-arm }
-          - { target: darwin-x64, runner: macos-15-intel }
-          - { target: darwin-arm64, runner: macos-15 }
+        # macOS and Windows legs are nightly and release only; no PR label selects them.
+        include: ${{ fromJSON(inputs.release_build && '[{"target":"win32-x64","runner":"windows-2025"},{"target":"win32-arm64","runner":"windows-11-arm"},{"target":"linux-x64","runner":"ubuntu-24.04"},{"target":"linux-arm64","runner":"ubuntu-24.04-arm"},{"target":"darwin-x64","runner":"macos-15-intel"},{"target":"darwin-arm64","runner":"macos-15"}]' || '[{"target":"linux-x64","runner":"ubuntu-24.04"},{"target":"linux-arm64","runner":"ubuntu-24.04-arm"}]') }}
     runs-on: ${{ matrix.runner }}
     defaults:
       run:
@@ -85,13 +80,17 @@ jobs:
     steps:
       - uses: actions/download-artifact@v4
         with: { path: artifacts, merge-multiple: true }
-      - name: Require seven exact, same-version VSIX packages
+      - name: Require the exact, same-version VSIX packages
+        env:
+          RELEASE_BUILD: ${{ inputs.release_build && 'true' || 'false' }}
         run: |
           python - <<'PY'
-          import pathlib, re, sys
+          import os, pathlib, re, sys
           files = list(pathlib.Path('artifacts').glob('*.vsix'))
           expected = {'win32-x64','win32-arm64','linux-x64','linux-arm64','darwin-x64','darwin-arm64','universal'}
           found = {re.match(r'fastled-wasm-(.+)-(win32-x64|win32-arm64|linux-x64|linux-arm64|darwin-x64|darwin-arm64|universal)\.vsix$', p.name) for p in files}
-          if len(files) != 7 or None in found or {x.group(2) for x in found} != expected or len({x.group(1) for x in found}) != 1:
-              raise SystemExit(f'expected exact seven same-version VSIX files, got {[p.name for p in files]}')
+          if os.environ['RELEASE_BUILD'] != 'true':
+              expected = {'linux-x64','linux-arm64','universal'}
+          if len(files) != len(expected) or None in found or {x.group(2) for x in found} != expected or len({x.group(1) for x in found}) != 1:
+              raise SystemExit(f'expected exact same-version VSIX files, got {[p.name for p in files]}')
           PY
