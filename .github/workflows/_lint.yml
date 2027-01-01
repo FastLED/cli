@@ -109,10 +109,10 @@ jobs:
 
       # Every target in [workspace.metadata.soldr].targets, plus the Python checks.
       - name: Lint (all targets)
-        if: inputs.run-dylint
+        if: github.event_name == 'push' || inputs.run-dylint
         run: env -u RUSTUP_TOOLCHAIN soldr lint
       - name: Lint without Dylint
-        if: ${{ !inputs.run-dylint }}
+        if: ${{ github.event_name != 'push' && !inputs.run-dylint }}
         run: ./lint --skip-dylint
 
       - name: Upload failure logs
