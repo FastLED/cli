@@ -86,7 +86,7 @@ jobs:
   call:
     name: Lint (format, Clippy, Dylint)
     needs: [verify, pool]
-    if: ${{ !cancelled() && needs.verify.outputs.skip_call != 'true' }}
+    if: ${{ !cancelled() && (github.event_name == 'push' || needs.verify.outputs.skip_call != 'true') }}
     uses: ./.github/workflows/_lint.yml
     with:
       source-sha: ${{ github.event_name == 'workflow_dispatch' && inputs.candidate_sha || github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
