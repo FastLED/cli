@@ -1,6 +1,6 @@
 name: macOS ARM Live Test
 
-# Apple Silicon coverage for pull requests without compiling on a Mac.
+# Apple Silicon nightly and release coverage without compiling on a Mac.
 #
 # `cross-build` produces everything on Linux through Soldr's cross toolchain
 # (bundled LLVM plus the managed macOS SDK):
@@ -13,17 +13,13 @@ name: macOS ARM Live Test
 # - the installed wheel's live render in the shipped WKWebView viewer,
 # - a real Safari smoke test of the same compiled sketch.
 #
-# The native macOS build/lint/test workflows no longer run on pull requests;
-# they still run on main pushes and manual dispatch.
+# Every macOS workflow starts only by dispatch: nightly from
+# full-coverage.yml, or for an exact release candidate.
 # The execution stays on a hosted runner: in a docker-mac-x64 guest on a Linux
 # runner there is no GPU, and both the viewer's WebKit and Safari report no
 # WebGL, so a sketch cannot render (#251, macos-x64-guest-webkit-probe.yml).
 
 on:
-  push:
-    branches: [main]
-  pull_request:
-    types: [opened, synchronize, reopened, labeled, unlabeled]
   workflow_dispatch:
     inputs:
       candidate_sha:
@@ -43,7 +39,6 @@ env:
 
 jobs:
   cross-build:
-    if: github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'ci-full'))
     runs-on: ubuntu-latest
     timeout-minutes: 45
     defaults:

@@ -23,8 +23,6 @@ name: macOS x64 Guest WebKit Probe
 # the probe itself. The job summary reports what each WebKit client saw.
 
 on:
-  pull_request:
-    types: [opened, synchronize, reopened, labeled, unlabeled]
   workflow_dispatch:
     inputs:
       candidate_sha:
@@ -40,7 +38,6 @@ permissions:
 
 jobs:
   probe:
-    if: github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'ci-full'))
     runs-on: ubuntu-latest
     timeout-minutes: 90
     steps:

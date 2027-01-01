@@ -1,10 +1,6 @@
 name: macOS x86 Lint
 
 on:
-  push:
-    branches: [main]
-  pull_request:
-    types: [opened, synchronize, reopened, labeled, unlabeled]
   workflow_dispatch:
     inputs:
       candidate_sha:

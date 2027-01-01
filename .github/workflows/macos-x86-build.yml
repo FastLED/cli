@@ -1,10 +1,6 @@
 name: macOS x86 Build
 
 on:
-  push:
-    branches: [main]
-  pull_request:
-    types: [opened, synchronize, reopened, labeled, unlabeled]
   workflow_dispatch:
     inputs:
       candidate_sha:
@@ -20,13 +16,13 @@ concurrency:
 
 jobs:
   call:
-    if: github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'ci-full'))
     uses: ./.github/workflows/_build.yml
     with:
       source-sha: ${{ github.event_name == 'workflow_dispatch' && inputs.candidate_sha || github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
       runs-on: macos-15-intel
       # Explicit target so CI wheels/binaries are identical to the release
       # builds in auto-release.yml (same artifact names, plat-name tags, and
-      # soldr cache key), letting auto-release reuse them (#170).
+      # soldr cache key). auto-release builds its own from _build.yml at the
+      # release SHA and downloads no artifact from this run (#170).
       # The Intel host also executes x86 tests on the architecture we ship.
       rust-target: x86_64-apple-darwin
