@@ -63,20 +63,12 @@ jobs:
 
       # Plain `soldr lint` also runs Clippy for aarch64 Linux, whose GTK/WebKit
       # -sys crates ask pkg-config for arm64 libraries.
-      - name: Install system dependencies (Linux arm64 cross lint)
+      - name: Fetch arm64 pkg-config files (Linux arm64 cross lint)
         if: inputs.run-dylint
         run: |
-          sudo dpkg --add-architecture arm64
-          sudo sed -i '/^Types:/a Architectures: amd64' /etc/apt/sources.list.d/ubuntu.sources
-          . /etc/os-release
-          printf '%s\n' 'Types: deb' 'URIs: http://ports.ubuntu.com/ubuntu-ports/' \
-            "Suites: $VERSION_CODENAME $VERSION_CODENAME-updates $VERSION_CODENAME-security" \
-            'Components: main universe' 'Architectures: arm64' \
-            'Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg' |
-            sudo tee /etc/apt/sources.list.d/ubuntu-ports-arm64.sources >/dev/null
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq --no-remove libgtk-3-dev:arm64 libwebkit2gtk-4.1-dev:arm64 libayatana-appindicator3-dev:arm64 librsvg2-dev:arm64
-          echo "PKG_CONFIG_PATH_aarch64_unknown_linux_gnu=/usr/lib/aarch64-linux-gnu/pkgconfig:/usr/share/pkgconfig" >> "$GITHUB_ENV"
+          ci/arm64_pkgconfig_sysroot.sh "$RUNNER_TEMP/arm64"
+          root="$RUNNER_TEMP/arm64/sysroot"
+          echo "PKG_CONFIG_PATH_aarch64_unknown_linux_gnu=$root/usr/lib/aarch64-linux-gnu/pkgconfig:$root/usr/share/pkgconfig" >> "$GITHUB_ENV"
 
       - uses: forge-ci/setup-soldr@v0
         id: soldr

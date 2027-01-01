@@ -4,7 +4,7 @@ lanes:
   # Lint-only per GATE-019 (tests always run in CI). Plain `soldr lint` covers
   # every declared target, because CI skips the only cross-target lint job when
   # this lane is attested. A host without arm64 GTK/WebKit pkg-config files
-  # cannot attest; push plainly and CI lints.
+  # cannot attest (see ci/arm64_pkgconfig_sysroot.sh); push plainly and CI lints.
   rust:
     stage: lint
     run: [soldr, lint]
