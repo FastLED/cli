@@ -1,12 +1,13 @@
 version: 1
 lanes:
   # `run`: what the bare `prooft` runner (and optional `./push`) executes.
-  # Lint-only per GATE-019 (tests always run in CI). Host-only because Linux
-  # targets link native system GTK/WebKit (tauri-webview); other platforms run
-  # their own native lint workflows.
+  # Lint-only per GATE-019 (tests always run in CI). Plain `soldr lint` covers
+  # every declared target, because CI skips the only cross-target lint job when
+  # this lane is attested. A host without arm64 GTK/WebKit pkg-config files
+  # cannot attest; push plainly and CI lints.
   rust:
     stage: lint
-    run: [soldr, lint, rust, --host-only, --check]
+    run: [soldr, lint]
     inputs: ["crates/**", "dylints/**", "src/**", "ci/**", "tests/**", "examples/**", "demo/**", "vscode-plugin/**", ".github/workflows/_lint.yml", Cargo.toml, Cargo.lock, rust-toolchain.toml, pyproject.toml, uv.lock, setup.py, MANIFEST.in, README.md, LICENSE, lint, push, ci-attestations.yml]
 gates:
   rust/all/lint: {lane: rust}

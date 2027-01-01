@@ -1,7 +1,10 @@
 # Fractional CI and release gate
 
-Main updates run the hosted Linux x86 lint gate. Ordinary pull requests can
-reuse fresh local proof for that gate. The literal `ci-test` PR label requests
+Main updates and pull requests run one lint job, on Linux x86: plain
+`soldr lint`, which runs Clippy for every target in
+`[workspace.metadata.soldr].targets`. The native lint workflows for the other
+platforms run only under `ci-full` or an exact-SHA dispatch. Ordinary pull
+requests can reuse fresh local proof for the Linux gate. The literal `ci-test` PR label requests
 Linux x86 unit and integration tests. A fresh unit-test proof can satisfy the
 unit-test job.
 
