@@ -68,7 +68,9 @@ jobs:
         run: |
           ci/arm64_pkgconfig_sysroot.sh "$RUNNER_TEMP/arm64"
           root="$RUNNER_TEMP/arm64/sysroot"
-          echo "PKG_CONFIG_PATH_aarch64_unknown_linux_gnu=$root/usr/lib/aarch64-linux-gnu/pkgconfig:$root/usr/share/pkgconfig" >> "$GITHUB_ENV"
+          # LIBDIR, target-scoped: soldr sets the unscoped PKG_CONFIG_LIBDIR
+          # (its cross sysroot) and its own PKG_CONFIG_PATH_<triple>.
+          echo "PKG_CONFIG_LIBDIR_aarch64_unknown_linux_gnu=$root/usr/lib/aarch64-linux-gnu/pkgconfig:$root/usr/lib/pkgconfig:$root/usr/share/pkgconfig" >> "$GITHUB_ENV"
 
       - uses: forge-ci/setup-soldr@v0
         id: soldr
