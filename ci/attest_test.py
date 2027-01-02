@@ -20,6 +20,7 @@ def main() -> int:
         f"Unit tests: {workers} workers ({cpus} CPUs, 1-minute load {load:.1f})",
         flush=True,
     )
+    # soldr-lint-ci: allow managed-build-defaults -- the worker count follows the host load, for tests and builds alike
     env = {**os.environ, "RUST_TEST_THREADS": workers, "CARGO_BUILD_JOBS": workers}
     return subprocess.run(["./test"], env=env, check=False).returncode
 

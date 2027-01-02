@@ -576,7 +576,7 @@ fn has_only_fields(fields: &[(String, Value)], permitted: &[&str]) -> bool {
 }
 
 fn acknowledge(pending_writes: &AtomicUsize) {
-    let _ = pending_writes.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |pending| {
+    let _ = pending_writes.try_update(Ordering::Relaxed, Ordering::Relaxed, |pending| {
         pending.checked_sub(1)
     });
 }

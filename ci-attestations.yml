@@ -7,7 +7,7 @@ lanes:
   # cannot attest (see ci/arm64_pkgconfig_sysroot.sh); push plainly and CI lints.
   rust:
     stage: lint
-    run: [soldr, lint]
+    run: [soldr, lint, --cross-dylint]
     inputs: ["crates/**", "dylints/**", "src/**", "ci/**", "tests/**", "examples/**", "demo/**", "vscode-plugin/**", ".github/workflows/_lint.yml", Cargo.toml, Cargo.lock, rust-toolchain.toml, pyproject.toml, uv.lock, setup.py, MANIFEST.in, README.md, LICENSE, lint, push, ci-attestations.yml]
 gates:
   rust/all/lint: {lane: rust}
