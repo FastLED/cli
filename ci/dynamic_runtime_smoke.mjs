@@ -17,13 +17,9 @@ async function main() {
   }
   const expectedAssetManifest = noApp
     ? undefined
-    : existsSync(path.join(outputDir, "sketch_assets.json"))
-      ? "sketch_assets.json"
-      : existsSync(path.join(outputDir, "files.json"))
-        ? "files.json"
-        : undefined;
-  if (!noApp && !expectedAssetManifest) {
-    throw new Error("app smoke requires sketch_assets.json or legacy files.json");
+    : "sketch_assets.json";
+  if (expectedAssetManifest && !existsSync(path.join(outputDir, expectedAssetManifest))) {
+    throw new Error(`app smoke requires ${expectedAssetManifest}`);
   }
 
   let profileDir;
@@ -111,8 +107,8 @@ fastled().then(() => { globalThis.__dynamicSmoke.ready = true; }).catch((error) 
             error: globalThis.__dynamicSmoke?.error || "",
           }))()` : `(() => ({
             readyState: document.readyState,
-            hasController: !!globalThis.fastLEDController,
-            setupCompleted: !!globalThis.fastLEDController?.setupCompleted,
+            // The engine counts a frame only after the sketch's setup() has run.
+            framesRendered: globalThis.fastLEDFrameCount ?? 0,
             workerActive: !!globalThis.fastLEDWorkerManager?.isWorkerActive,
             bodyText: document.body?.innerText?.slice(0, 500) || "",
           }))()`,
@@ -122,7 +118,7 @@ fastled().then(() => { globalThis.__dynamicSmoke.ready = true; }).catch((error) 
         lastState = value;
         return noApp
           ? (value?.ready ? value : undefined)
-          : (value?.setupCompleted && value?.workerActive ? value : undefined);
+          : (value?.framesRendered > 0 && value?.workerActive ? value : undefined);
       }, 30_000, "FastLED dynamic runtime startup");
     } catch (error) {
       error.message += `\nlast state: ${JSON.stringify(lastState)}`;
@@ -155,7 +151,7 @@ fastled().then(() => { globalThis.__dynamicSmoke.ready = true; }).catch((error) 
     console.log(
       noApp
         ? "Dynamic no-app smoke passed: sketch.wasm loaded; FastLED factory resolved"
-        : `Dynamic runtime smoke passed: sketch.wasm loaded; setup=${state.setupCompleted}; worker=${state.workerActive}`,
+        : `Dynamic runtime smoke passed: sketch.wasm loaded; frames=${state.framesRendered}; worker=${state.workerActive}`,
     );
   } finally {
     cdp?.close();

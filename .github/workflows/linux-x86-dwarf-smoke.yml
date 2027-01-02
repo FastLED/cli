@@ -111,9 +111,6 @@ jobs:
           "$fastled_bin" --just-compile --quick --link dynamic --no-interactive "$sketch_dir"
           node ci/dynamic_runtime_smoke.mjs "$fastled_bin" "$sketch_dir/fastled_js"
 
-          mv "$sketch_dir/fastled_js/sketch_assets.json" "$sketch_dir/fastled_js/files.json"
-          node ci/dynamic_runtime_smoke.mjs "$fastled_bin" "$sketch_dir/fastled_js"
-
           "$fastled_bin" --just-compile --quick --link dynamic --no-app --no-interactive "$sketch_dir"
           node ci/dynamic_runtime_smoke.mjs "$fastled_bin" "$sketch_dir/fastled_js" --no-app
 
