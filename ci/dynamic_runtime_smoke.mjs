@@ -17,13 +17,9 @@ async function main() {
   }
   const expectedAssetManifest = noApp
     ? undefined
-    : existsSync(path.join(outputDir, "sketch_assets.json"))
-      ? "sketch_assets.json"
-      : existsSync(path.join(outputDir, "files.json"))
-        ? "files.json"
-        : undefined;
-  if (!noApp && !expectedAssetManifest) {
-    throw new Error("app smoke requires sketch_assets.json or legacy files.json");
+    : "sketch_assets.json";
+  if (expectedAssetManifest && !existsSync(path.join(outputDir, expectedAssetManifest))) {
+    throw new Error(`app smoke requires ${expectedAssetManifest}`);
   }
 
   let profileDir;
