@@ -25,6 +25,13 @@ PLATFORMS = {
 PR_ONLY_JOBS = {
     "linux-x86-lint.yml": {"Verify local attestations", "Linux x86 Unit Test"},
 }
+# Linux workflows that build the product for a smoke test. Like macOS and
+# Windows, they start only by dispatch (nightly, release, diagnosis).
+DISPATCH_ONLY_LINUX = {
+    "linux-x86-dwarf-smoke.yml",
+    "linux-x86-render-smoke.yml",
+    "linux-x86-terminal-test.yml",
+}
 POLL_SECONDS = 120  # 29 workflows × runs/jobs endpoints; stay well below API limits.
 
 
@@ -174,8 +181,12 @@ def main():
     workflows = manifest["workflows"]
     platform_tests = manifest["platform_tests"]
     if args.event == "pull_request":
-        # macOS and Windows never run for a pull request, whatever its labels.
-        workflows = [name for name in workflows if name.startswith("linux-")]
+        # Dispatch-only workflows never run for a pull request, whatever its labels.
+        workflows = [
+            name
+            for name in workflows
+            if name.startswith("linux-") and name not in DISPATCH_ONLY_LINUX
+        ]
         platform_tests = {
             platform: checks
             for platform, checks in platform_tests.items()

@@ -34,6 +34,9 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: ${{ inputs.source-sha || github.sha }}
+          # soldr lint compares policy findings with the base commit.
+          fetch-depth: 0
+          filter: blob:none
       - name: Verify checkout SHA
         env:
           EXPECTED_SHA: ${{ inputs.source-sha || github.sha }}
@@ -77,7 +80,6 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ github.token }}
         with:
-          version: "0.9.65"
           # cache-preset: foundation expands to build-cache: true +
           # target-cache: false + cargo-registry-cache: false +
           # prebuild-deps: soldr-cook (setup-soldr v0.9.17+, #251).
@@ -96,9 +98,9 @@ jobs:
           # the dylint driver dir, exposing dylint-cache-hit so we can skip the
           # expensive cargo installs below (#170).
           dylint-cache: ${{ inputs.run-dylint }}
-          dylint-toolchain: nightly-2026-08-15
-          cargo-dylint-version: "6.2.0"
-          dylint-link-version: "6.2.0"
+          dylint-toolchain: nightly-2026-11-13
+          cargo-dylint-version: "6.8.0"
+          dylint-link-version: "6.8.0"
 
       - name: Sync Python deps
         run: uv sync --group dev
@@ -107,10 +109,11 @@ jobs:
         if: inputs.run-dylint
         run: env -u RUSTUP_TOOLCHAIN soldr dylint prepare
 
-      # Every target in [workspace.metadata.soldr].targets, plus the Python checks.
+      # Clippy and Dylint in one compiler for every target in
+      # [workspace.metadata.soldr].targets, plus the Python checks.
       - name: Lint (all targets)
         if: github.event_name == 'push' || inputs.run-dylint
-        run: env -u RUSTUP_TOOLCHAIN soldr lint
+        run: env -u RUSTUP_TOOLCHAIN soldr lint --cross-dylint
       - name: Lint without Dylint
         if: ${{ github.event_name != 'push' && !inputs.run-dylint }}
         run: ./lint --skip-dylint

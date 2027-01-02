@@ -9,11 +9,12 @@ requests can reuse fresh local proof for the Linux gate. The literal `ci-test` P
 Linux x86 unit and integration tests. A fresh unit-test proof can satisfy the
 unit-test job.
 
-The `ci-full` label runs every Linux platform workflow and includes the
-`ci-test` cells. Adding or removing a label retriggers the workflows.
+The `ci-full` label runs every Linux platform workflow except the three smoke
+tests below, and includes the `ci-test` cells. Adding or removing a label retriggers the workflows.
 
-macOS and Windows workflows, and the macOS and Windows VS Code legs, never
-start for a pull request, whatever its labels, or for a push. Each night
+macOS and Windows workflows, the macOS and Windows VS Code legs, and the Linux
+x86 DWARF, render and terminal tests (which build the product) never start for
+a pull request, whatever its labels, or for a push. Each night
 `full-coverage.yml` dispatches every platform workflow on `main`, builds the
 seven VSIX packages, requires them all to pass, and files or updates the issue
 "Nightly platform coverage failed" when they do not. To diagnose one platform

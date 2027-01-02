@@ -11,10 +11,10 @@ publish = false
 crate-type = ["cdylib"]
 
 [dependencies]
-dylint_linting = "=6.2.0"
+dylint_linting = "=6.8.0"
 
 [dev-dependencies]
-dylint_testing = "=6.2.0"
+dylint_testing = "=6.8.0"
 
 [package.metadata.rust-analyzer]
 rustc_private = true

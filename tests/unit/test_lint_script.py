@@ -98,16 +98,9 @@ def test_python_stages_run_and_cover_ci_without_dylint(tmp_path: Path) -> None:
         r"^uv run python ci/lint_python/keyboard_interrupt_checker\.py src tests ci$",
     )
 
-    # The Rust stages still ran through soldr.
-    assert any(line == "soldr cargo fmt --all --check" for line in log_lines)
-    assert any(
-        line.startswith("soldr cargo clippy --workspace --all-targets")
-        for line in log_lines
-    )
-
-    # Preparation fails closed, so the Dylint pass cannot run.
+    # Preparation fails closed, so the combined Clippy and Dylint pass cannot run.
     assert "soldr dylint prepare" in log_lines
-    assert "soldr dylint --all -- --workspace --all-targets" not in log_lines
+    assert "soldr lint rust --check --host-only" not in log_lines
 
 
 def test_missing_dylint_is_a_hard_failure_in_ci(tmp_path: Path) -> None:
@@ -138,7 +131,7 @@ def test_python_stages_precede_the_rust_stages(tmp_path: Path) -> None:
         if re.search(r"^uv (run )?pyright src tests ci$", line)
     )
     rust_index = next(
-        index for index, line in enumerate(log_lines) if line.startswith("soldr cargo")
+        index for index, line in enumerate(log_lines) if line.startswith("soldr")
     )
 
     assert pyright_index < rust_index
@@ -167,8 +160,8 @@ def test_linux_x86_job_lints_every_declared_target() -> None:
         encoding="utf-8"
     )
     policy = (REPO_ROOT / "ci-attestations.yml").read_text(encoding="utf-8")
-    assert "run: env -u RUSTUP_TOOLCHAIN soldr lint\n" in lint
-    assert "run: [soldr, lint]\n" in policy
+    assert "run: env -u RUSTUP_TOOLCHAIN soldr lint --cross-dylint\n" in lint
+    assert "run: [soldr, lint, --cross-dylint]\n" in policy
     for text in (lint, policy):
         assert "--host-only" not in text
 

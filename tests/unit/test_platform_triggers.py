@@ -15,6 +15,11 @@ NATIVE = sorted(
     for path in WORKFLOWS.glob("*.yml")
     if path.name.startswith(("macos-", "windows-"))
 )
+DISPATCH_ONLY_LINUX = (
+    "linux-x86-dwarf-smoke.yml",
+    "linux-x86-render-smoke.yml",
+    "linux-x86-terminal-test.yml",
+)
 
 
 def _triggers(name: str) -> set[str]:
@@ -24,8 +29,8 @@ def _triggers(name: str) -> set[str]:
     return set(re.findall(r"^  ([a-z_]+):", block.group(1), re.MULTILINE))
 
 
-@pytest.mark.parametrize("name", NATIVE)
-def test_native_workflow_starts_only_by_dispatch(name: str) -> None:
+@pytest.mark.parametrize("name", [*NATIVE, *DISPATCH_ONLY_LINUX])
+def test_native_and_smoke_workflows_start_only_by_dispatch(name: str) -> None:
     assert _triggers(name) == {"workflow_dispatch"}
     assert "labels.*.name" not in (WORKFLOWS / name).read_text(encoding="utf-8")
 
@@ -89,5 +94,6 @@ def test_checker_requires_native_cells_only_off_pull_requests(
     monkeypatch.setattr(sys, "argv", argv)
     assert checker.main() == 1
     assert any(name.startswith(("macos-", "windows-")) for name in seen) is native
+    assert any(name in DISPATCH_ONLY_LINUX for name in seen) is native
     manifest = json.loads((ROOT / "ci" / "full_coverage.json").read_text())
     assert (seen == manifest["workflows"]) is native

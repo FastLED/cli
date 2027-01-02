@@ -20,14 +20,16 @@ regression from coming back into a different module.
 
 ## Toolchain
 
-Builds against `nightly-2026-08-15` (see `rust-toolchain.toml`). The main
-workspace stays on stable; this sub-crate is intentionally not in the
-workspace. The local `[workspace]` table in `Cargo.toml` keeps Cargo from
-implicitly attaching this crate to the parent stable workspace.
+Builds against `nightly-2026-11-13` (see `rust-toolchain.toml`) with Dylint 6.8.0. The main
+workspace uses the same compiler, so `soldr lint` runs Clippy and this lint in
+one pass. Keep both channels equal: with different compilers each platform
+needs two passes. This sub-crate is intentionally not in the workspace. The
+local `[workspace]` table in `Cargo.toml` keeps Cargo from implicitly attaching
+it to the parent workspace.
 
 ## Running
 
-The repository `./lint` script runs this lint after `cargo clippy`. Soldr
+The repository `./lint` script runs this lint together with Clippy. Soldr
 prepares the published Dylint tools and driver for the pinned nightly;
 `.cargo/config.toml` directs the lint crate through `dylint-link` to emit
 the toolchain-suffixed library Dylint expects:
@@ -35,9 +37,6 @@ the toolchain-suffixed library Dylint expects:
 ```bash
 ./lint
 ```
-
-The root `rust-toolchain.toml` remains stable. The Dylint build/check clears
-the ambient stable `RUSTUP_TOOLCHAIN` so Soldr selects the pinned nightly.
 
 ## Reference
 

@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import os
 import platform
-import shutil
 import subprocess
 from pathlib import Path
 
@@ -124,21 +123,6 @@ def activate() -> None:
     )
 
 
-def _apply_rustc_wrapper(env: dict[str, str]) -> dict[str, str]:
-    """Set RUSTC_WRAPPER to zccache when available.
-
-    The project uses zccache via soldr for compile caching. This helper only
-    preserves the wrapper for legacy Python callers that build a subprocess
-    environment; repository scripts must invoke Rust through ``soldr``.
-    """
-    if env.get("RUSTC_WRAPPER"):
-        return env
-    found = shutil.which("zccache", path=env.get("PATH"))
-    if found:
-        env["RUSTC_WRAPPER"] = found
-    return env
-
-
 def clean_env() -> dict[str, str]:
     activate()
     env = os.environ.copy()
@@ -148,7 +132,6 @@ def clean_env() -> dict[str, str]:
         env = env | _windows_build_env()
         env.pop("VIRTUAL_ENV", None)
         env.setdefault("PYTHONUTF8", "1")
-    env = _apply_rustc_wrapper(env)
     return env
 
 
