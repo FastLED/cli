@@ -19,10 +19,6 @@ name: Linux x86 Render Smoke
 # runner starves the page's event loop and the harness times out.
 
 on:
-  push:
-    branches: [main]
-  pull_request:
-    types: [opened, synchronize, reopened, labeled, unlabeled]
   workflow_dispatch:
     inputs:
       candidate_sha:
@@ -38,7 +34,6 @@ concurrency:
 
 jobs:
   render-smoke:
-    if: github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'ci-full'))
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     defaults:

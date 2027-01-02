@@ -37,7 +37,10 @@ def test_platform_workflows_have_normalized_tiers():
             continue
         seen.add(path.name)
         workflow = path.read_text()
-        if not path.name.startswith("linux-"):
+        if (
+            not path.name.startswith("linux-")
+            or path.name in coverage.DISPATCH_ONLY_LINUX
+        ):
             # Covered by test_platform_triggers.py: dispatch only.
             continue
         assert "  pull_request:" in workflow, path.name

@@ -30,8 +30,10 @@ jobs:
   # variable to fall back to hosted.
   pool:
     name: Select runner
+    needs: [verify]
     if: >-
-      vars.FORGE_POOL_LABELS != ''
+      !cancelled() && needs.verify.outputs.skip_call != 'true'
+      && vars.FORGE_POOL_LABELS != ''
       && (github.event_name == 'push'
           || github.event_name == 'workflow_dispatch'
           || (github.event_name == 'pull_request'
